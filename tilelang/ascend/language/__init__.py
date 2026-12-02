@@ -67,6 +67,7 @@ from .tile_schedule import (  # noqa: F401
 )
 from .frame import Cube, CubeFrame, SimdVF, SimdVFFrame, SimtVF, SimtVFFrame, Vector, VectorFrame  # noqa: F401
 
+from . import comm as comm  # noqa: F401 (exposed as T.comm.*)
 from . import simd as simd  # noqa: F401 (exposed as T.simd.*)
 from . import vmi as vmi  # noqa: F401 (exposed as T.vmi.*)
 
@@ -117,6 +118,7 @@ _ASCEND_API_ALL = (
     "annotate_buffer_addresses",
     "annotate_manual_multi_buffer",
     "annotate_unlimit_memory",
+    "comm",
     "assume_conflict",
     "assume_no_conflict",
     "gemm_blockscaled",

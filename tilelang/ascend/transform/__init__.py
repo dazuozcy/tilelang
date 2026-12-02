@@ -80,6 +80,37 @@ def UnrollLoopSkipVF():
     return _ffi_api.UnrollLoopSkipVF()  # type: ignore
 
 
+def AscendLowerComm():
+    """Lower ``tl.ascend_comm_*`` (``T.comm.*``) into ``tl_commrw::`` extern calls.
+
+    Runs after AutoSchedule and ``AscendLowerTileOp``. Each op keeps only the
+    device-side arguments of its wrapper in ``src/tl_templates/ascend/commrw.h``
+    and becomes ``call_extern("void", "tl_commrw::<name>", ...)``; the trailing
+    ``tl.access_ptr`` regions that carried dependencies for the scheduler are
+    dropped. Functions with CommRW calls get the ``tl.ascend_comm`` attribute.
+    """
+    return _ffi_api.AscendLowerComm()  # type: ignore
+
+
+def AscendCommProfile():
+    """Bracket every ``tl_commrw::`` call with AIV cycle-counter stamps.
+
+    Enabled by the pass config ``PassConfigKey.TL_ASCEND_COMM_PROFILE``, a
+    string naming the kernel's 2-D ``int64`` parameter ``(blocks, words)`` that
+    receives the stamps; the kernel body carries no stamps itself. Runs right
+    after ``AscendLowerComm``. The ``T.comm`` calls are numbered ``site`` in
+    program order; word ``block * words + 2 * (site + num_sites * iter) + k``
+    holds the AIV cycle counter before (``k = 0``) or after (``k = 1``) call
+    ``site`` in iteration ``iter`` of the serial loops around it, with
+    ``words = 2 * num_sites * iterations`` and ``iterations`` the largest loop
+    trip count. The parameter must be at least that large. The layout
+    (``num_sites``, ``iterations``, ``words`` and per site the primitive and
+    the loop extents) is recorded as the PrimFunc attribute
+    ``"tl.ascend_comm_profile"`` of the pass output.
+    """
+    return _ffi_api.AscendCommProfile()  # type: ignore
+
+
 def NormalizePTOAllocMarkers():
     """Move VMI allocation kinds onto scoped carriers in the owning VF.
 

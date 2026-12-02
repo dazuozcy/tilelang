@@ -52,6 +52,7 @@
 #include "ascend/op/copy.h"
 #include "ascend/op/nd2nz.h"
 #include "ascend/op/utils.h"
+#include "ascend/transform/ascend_pipe.h"
 #include "ascend/transform/attr.h"
 #include "op/copy.h"
 #include "op/gemm.h"
@@ -941,6 +942,13 @@ private:
       // a flat one-cycle cost. A task carries exactly one statement.
       compute_latency = std::max<int64_t>(compute_latency, 1);
     }
+    if (const auto comm_call = FindAscendCommCall(task->stmt);
+        comm_call.defined()) {
+      // CommRW wrappers are opaque: asccomm::init, WQE construction and, for
+      // drain/wait_flag, polling dominate their cost.
+      compute_latency = std::max<int64_t>(
+          compute_latency, GetAscendCommCallCycles(comm_call.value()));
+    }
 
     int64_t total_latency = memory_latency + compute_latency;
 
@@ -1244,6 +1252,19 @@ private:
     }
 
     void VisitExpr_(const CallNode *op) final {
+      if (const auto callee = op->op.as<Op>();
+          callee && IsAscendCommOp(callee.value())) {
+        // CommRW wrappers are opaque to the vector cost model; charge the
+        // wrapper cost instead of counting their access_ptr descriptors.
+        int64_t cycles = GetAscendCommCallCycles(ffi::GetRef<Call>(op));
+        for (const auto &loop : loop_stack) {
+          cycles = CheckedSerialTaskMultiply(cycles, loop.trip_count,
+                                             "comm task latency");
+        }
+        total_latency =
+            CheckedSerialTaskAdd(total_latency, cycles, "comm task latency");
+        return;
+      }
       if (op->op.same_as(tl::ascend_nd2nz_scatter())) {
         // This opaque helper's loops, conversions and stores are absent from
         // TIR. Count the full template, including repeated calls inside a VF.

@@ -391,6 +391,9 @@ class Environment:
 
     # External library include paths
     CUTLASS_INCLUDE_DIR = EnvVar("TL_CUTLASS_PATH", None)
+    # CANN toolkit root providing the CommRW (asccomm) device headers. Only
+    # needed when it differs from the toolkit bisheng compiles against.
+    ASCEND_COMM_SDK = EnvVar("TL_ASCEND_COMM_SDK", None)
 
     # TVM integration
     TVM_PYTHON_PATH = EnvVar("TVM_IMPORT_PYTHON_PATH", None)

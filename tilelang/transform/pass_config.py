@@ -86,6 +86,11 @@ class PassConfigKey(str, Enum):
     TL_ENABLE_AUTO_SCHEDULE = "tl.enable_auto_schedule"
     """Enable Ascend auto scheduling. Default: True."""
 
+    TL_ASCEND_COMM_PROFILE = "tl.ascend_comm_profile"
+    """Name of the 2-D int64 kernel parameter that receives AIV cycle-counter
+    stamps around every T.comm call (see
+    tilelang.ascend.transform.AscendCommProfile). Default: unset (no stamps)."""
+
     TL_ENABLE_AUTO_WARP_SPECIALIZATION = "tl.enable_auto_warp_specialization"
     """Name of the automatic warp-specialization scheduler to run (e.g.
     "role_based"). Default: unset (disabled)."""

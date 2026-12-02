@@ -30,6 +30,7 @@
 #include <tvm/tirx/builtin.h>
 #include <tvm/tirx/expr.h>
 #include <tvm/tirx/op.h>
+#include <tvm/tirx/stmt_functor.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -64,6 +65,58 @@ enum class ResourcePipe : uint16_t {
 
 inline constexpr uint16_t PipeMask(ResourcePipe pipe) {
   return static_cast<uint16_t>(pipe);
+}
+
+// True for the tl.ascend_comm_* primitives (T.comm.*). They stay registered ops
+// through AutoSchedule so the scheduler can see their access_ptr regions, and
+// only become tl_commrw:: extern calls in AscendLowerComm.
+inline bool IsAscendCommOp(const Op &op) {
+  const std::string name = op->name;
+  return name.rfind("tl.ascend_comm_", 0) == 0;
+}
+
+// CommRW calls that block the scalar stream until a remote event completes
+// (drain: local CQEs; wait_flag: a peer-written flag word).
+inline bool IsAscendBlockingCommOp(const Op &op) {
+  return op.same_as(ascend_comm_drain()) || op.same_as(ascend_comm_wait_flag());
+}
+
+// Placeholder cycle costs of the CommRW wrappers on an AIV, used until M4
+// replaces them with a byte-count model. asccomm::init plus WQE construction
+// and the doorbell dominate the non-blocking calls.
+inline constexpr int64_t kAscendCommIssueCycles = 500;
+inline constexpr int64_t kAscendCommDrainCycles = 2000;
+inline constexpr int64_t kAscendCommWaitCycles = 5000;
+
+inline int64_t GetAscendCommCallCycles(const Call &call) {
+  const auto callee = call->op.as<Op>();
+  if (!callee || !IsAscendCommOp(callee.value())) {
+    return 0;
+  }
+  if (callee->same_as(ascend_comm_drain())) {
+    return kAscendCommDrainCycles;
+  }
+  if (callee->same_as(ascend_comm_wait_flag())) {
+    return kAscendCommWaitCycles;
+  }
+  return kAscendCommIssueCycles;
+}
+
+// First CommRW call in ``stmt``, if any.
+inline Optional<Call> FindAscendCommCall(const Stmt &stmt) {
+  Optional<Call> found;
+  PostOrderVisit(stmt, [&](const ObjectRef &node) {
+    if (found.defined()) {
+      return;
+    }
+    if (const auto *call = node.as<CallNode>()) {
+      const auto callee = call->op.as<Op>();
+      if (callee && IsAscendCommOp(callee.value())) {
+        found = ffi::GetRef<Call>(call);
+      }
+    }
+  });
+  return found;
 }
 
 inline constexpr uint16_t kAllResourcePipes = PipeMask(ResourcePipe::kAll);
@@ -282,8 +335,9 @@ inline uint16_t GetAscendCallPipeMask(const Call &call) {
       op.same_as(ascend_set_mmad_direction()) ||
       op.same_as(ascend_set_atomic()) || op.same_as(ascend_set_atomic_none()) ||
       op.same_as(ascend_read_gm_bypass_dcache()) ||
-      op.same_as(ascend_write_gm_bypass_dcache()) || op.same_as(loop_break()) ||
-      op.same_as(device_assert()) || op.same_as(device_assert_with_msg())) {
+      op.same_as(ascend_write_gm_bypass_dcache()) || IsAscendCommOp(op) ||
+      op.same_as(loop_break()) || op.same_as(device_assert()) ||
+      op.same_as(device_assert_with_msg())) {
     return PipeMask(ResourcePipe::kScalar);
   }
 

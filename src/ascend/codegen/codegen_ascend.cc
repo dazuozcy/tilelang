@@ -564,6 +564,7 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   has_gemm_l0_ = false;
   has_gemm_l1_ = false;
   has_philox_rng_ = false;
+  has_commrw_ = false;
   require_batch_mode_ = false;
   ascend_rng_state_var_.clear();
   unroll_factor_.clear();
@@ -602,6 +603,14 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
       }
     }
     if (const auto *call = n.as<CallNode>()) {
+      // T.comm.* lowers to extern calls into the CommRW wrappers.
+      if (call->op.same_as(builtin::call_extern()) || call->op.same_as(builtin::call_pure_extern())) {
+        if (const auto *sym = call->args[0].as<StringImmNode>()) {
+          if (const std::string name = sym->value; name.rfind("tl_commrw::", 0) == 0) {
+            has_commrw_ = true;
+          }
+        }
+      }
       if (call->op.same_as(tl::ascend_cross_core_set_flag()) ||
           call->op.same_as(tl::ascend_cross_core_wait_flag())) {
         ICHECK_EQ(call->args.size(), 3)
@@ -661,6 +670,11 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   if (has_gm_bypass_dcache_ && !has_gm_bypass_dcache_included_) {
     preamble_stream_ << "#include <tl_templates/ascend/dcache_bypass.h>\n";
     has_gm_bypass_dcache_included_ = true;
+  }
+
+  // Conditionally include commrw.h when T.comm.* emitted tl_commrw:: calls
+  if (has_commrw_) {
+    preamble_stream_ << "#include <tl_templates/ascend/commrw.h>\n";
   }
 
   // Conditionally include philox_rng.h when tl.rng_init is used

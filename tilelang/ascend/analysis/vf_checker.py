@@ -1,11 +1,36 @@
 from __future__ import annotations
 
 from tvm import tirx
-from tvm.tirx import BufferLoad, BufferStore, For, PrimFunc, PyStmtExprVisitor
+from tvm.tirx import BufferLoad, BufferStore, For, PrimFunc, PyStmtExprVisitor, stmt_functor
 from tvm.tirx.transform import prim_func_pass
 
 _VF_BLOCK_NAMES = ("SIMD_VF", "SIMT_VF")
+_VECTOR_BLOCK_NAME = "VECTOR"
 _REGION_WRITE_ACCESS_MASK = 2
+# T.comm.wait_flag only polls a local flag; every other T.comm op drives a
+# channel, which one AIV must own at a time.
+_COMM_OPS_WITHOUT_CHANNEL = ("tl.ascend_comm_wait_flag",)
+
+
+def _is_const_test(condition, var) -> bool:
+    """``var == <integer constant>`` (either operand order)."""
+    if var is None or not isinstance(condition, tirx.EQ):
+        return False
+    a, b = condition.a, condition.b
+    return (isinstance(b, tirx.IntImm) and a.same_as(var)) or (isinstance(a, tirx.IntImm) and b.same_as(var))
+
+
+def _depends_on(expr, var) -> bool:
+    """Whether ``expr`` reads ``var``."""
+    found = False
+
+    def visit(node):
+        nonlocal found
+        if isinstance(node, tirx.Var) and node.same_as(var):
+            found = True
+
+    stmt_functor.post_order_visit(expr, visit)
+    return found
 
 
 @tirx.functor.visitor
@@ -17,8 +42,19 @@ class _VFCheckVisitor(PyStmtExprVisitor):
         self.vf_scope_stack: list[tirx.SBlock] = []
         self.vf_alloc_owners: dict[tirx.Var, tuple[tirx.SBlock, str]] = {}
         self.vf_local_vars: set[tirx.Var] = set()
+        # Per enclosing T.Vector block: [block, runs on both AIVs, cthread
+        # variable (None until seen), current statement guarded by
+        # `if sid == <const>`].
+        self.vector_blocks: list[list] = []
 
     def visit_sblock_(self, op: tirx.SBlock) -> None:
+        if op.name_hint == _VECTOR_BLOCK_NAME:
+            self.vector_blocks.append([op, False, None, False])
+            try:
+                super().visit_sblock_(op)
+            finally:
+                self.vector_blocks.pop()
+
         if op.name_hint in _VF_BLOCK_NAMES:
             was_inside = self.inside_vf
             was_simd = self.inside_simd_vf
@@ -77,6 +113,33 @@ class _VFCheckVisitor(PyStmtExprVisitor):
                 "This is not allowed because the variable would need pointer-type capture."
             )
 
+    def visit_attr_stmt_(self, op: tirx.AttrStmt) -> None:
+        if self.vector_blocks:
+            current = self.vector_blocks[-1]
+            # `T.sblock_attr({"vector_count": n})` inside the VECTOR block.
+            if op.attr_key == "vector_count" and isinstance(op.node, tirx.SBlock) and op.node.same_as(current[0]):
+                current[1] = int(op.value) > 1
+            # `sid = T.launch_thread("cthread", n)`: n is the number of AIVs
+            # of the block that run the body.
+            elif op.attr_key == "thread_extent" and isinstance(op.node, tirx.IterVar) and op.node.thread_tag == "cthread":
+                current[1] = int(op.value) > 1
+                current[2] = op.node.var
+        super().visit_attr_stmt_(op)
+
+    def visit_if_then_else_(self, op: tirx.IfThenElse) -> None:
+        if self.vector_blocks:
+            current = self.vector_blocks[-1]
+            if current[1] and not current[3] and _is_const_test(op.condition, current[2]):
+                current[3] = True
+                try:
+                    self.visit_stmt(op.then_case)
+                finally:
+                    current[3] = False
+                if op.else_case is not None:
+                    self.visit_stmt(op.else_case)
+                return
+        super().visit_if_then_else_(op)
+
     def visit_for_(self, op: For) -> None:
         if op.kind == tirx.ForKind.PARALLEL and not self.inside_vf:
             raise ValueError(
@@ -124,6 +187,8 @@ class _VFCheckVisitor(PyStmtExprVisitor):
         super().visit_evaluate_(op)
 
     def visit_call_(self, op: tirx.Call) -> None:
+        if isinstance(op.op, tirx.op.Op) and op.op.name.startswith("tl.ascend_comm_"):
+            self._check_comm_call(op)
         if op.op.same_as(tirx.op.Op.get("tl.region")) and len(op.args) >= 2:
             buffer_load = op.args[0]
             access_mask = op.args[1]
@@ -134,6 +199,29 @@ class _VFCheckVisitor(PyStmtExprVisitor):
             ):
                 self._check_vf_local_var_write(buffer_load.buffer)
         super().visit_call_(op)
+
+    def _check_comm_call(self, call: tirx.Call) -> None:
+        """T.comm.* submits CommRW work from AIV scalar code and touches GM."""
+        if self.inside_simd_vf:
+            raise ValueError(
+                "[TileLang Semantic Check] "
+                f"T.comm call '{call.op.name}' inside a SIMD_VF block is not allowed. "
+                "SIMD_VF blocks cannot access global memory or issue CommRW work — "
+                "move the call outside the SIMD_VF block."
+            )
+        if self.vector_blocks:
+            _, multi_aiv, sid, guarded = self.vector_blocks[-1]
+            if multi_aiv and not guarded and call.op.name not in _COMM_OPS_WITHOUT_CHANNEL:
+                if sid is not None and _depends_on(call.args[0], sid):
+                    return
+                raise ValueError(
+                    "[TileLang Semantic Check] "
+                    f"T.comm call '{call.op.name}' would run on both AIVs of its T.Vector(vector=2) block "
+                    "with the same channel, posting the transfer twice and racing on the channel. "
+                    "Use T.Vector(vector=1), guard the call with `if sid == 0:`, or give each AIV its own "
+                    "channel by making the channel index depend on `sid` (e.g. ch=bx * 2 + sid with "
+                    "T.comm.configure(channels_per_peer=2 * blocks))."
+                )
 
     def visit_buffer_store_(self, op: BufferStore) -> None:
         self._check_vf_allocation_scope(op.buffer)
@@ -174,7 +262,7 @@ def VFChecker():
     """Check VF block usage rules:
     - All T.Parallel loops must be inside SIMD_VF or SIMT_VF blocks.
     - Copy operations outside VF blocks must have matching source and destination dtypes.
-    - SIMD_VF blocks must not access global memory.
+    - SIMD_VF blocks must not access global memory, including T.comm calls.
     - Buffers allocated inside a VF block must not escape that VF scope.
     - local.var buffers allocated outside a VF block must not be modified inside it.
     """

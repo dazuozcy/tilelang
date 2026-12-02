@@ -110,6 +110,47 @@ file(GLOB TILE_LANG_ASCEND_ACTIVE_SRCS
 list(REMOVE_ITEM TILE_LANG_ASCEND_ACTIVE_SRCS ${TILE_LANG_ASCEND_ALWAYS_SRCS})
 list(APPEND TILE_LANG_SRCS ${TILE_LANG_ASCEND_ACTIVE_SRCS})
 
+# Optional: HCCL host headers for the CommRW (T.comm) control plane. Detected
+# the same way as the profiling headers above.
+find_path(
+  _tilelang_hccl_include_dir
+  hccl/hccl_channel.h
+  HINTS
+    "${ASCEND_HOME_PATH}"
+    "${ASCEND_TOOLKIT_HOME}"
+    "${ASCEND_HOME}"
+    "$ENV{ASCEND_HOME_PATH}"
+    "$ENV{ASCEND_TOOLKIT_HOME}"
+    "$ENV{ASCEND_HOME}"
+    /usr/local/Ascend/ascend-toolkit/latest
+    /usr/local/Ascend/cann
+  PATH_SUFFIXES include
+  NO_CACHE
+)
+
+if(_tilelang_hccl_include_dir)
+  # The comm runtime hands toolkit structs (HcclCommConfig, HcclChannelDesc,
+  # CommMem) to libhccl, so their layouts must come from the headers; the
+  # library itself is still only dlopen'ed at runtime (src/ascend/stubs/hccl.cc).
+  set_property(
+    SOURCE src/ascend/runtime/ascend_comm.cc src/ascend/stubs/hccl.cc
+    APPEND PROPERTY INCLUDE_DIRECTORIES "${_tilelang_hccl_include_dir}"
+  )
+  set_property(
+    SOURCE src/ascend/runtime/ascend_comm.cc src/ascend/stubs/hccl.cc
+    APPEND PROPERTY COMPILE_DEFINITIONS TILELANG_HAS_HCCL
+  )
+  list(APPEND TILE_LANG_SRCS src/ascend/stubs/hccl.cc)
+  message(STATUS "Ascend HCCL host API enabled (${_tilelang_hccl_include_dir})")
+else()
+  message(STATUS
+    "hccl/hccl_channel.h was not found; building Ascend without the T.comm "
+    "host API. Set ASCEND_HOME_PATH to a CANN toolkit and reconfigure to "
+    "enable it."
+  )
+endif()
+unset(_tilelang_hccl_include_dir)
+
 if(TILELANG_USE_ASCEND_STUBS)
   # ==========================================================================
   # ascendcl Stub Library (libstub_ascendcl.so)

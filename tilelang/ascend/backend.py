@@ -17,6 +17,12 @@ def tilelang_callback_ascend_compile(code, target, pass_config=None):
     cfg = pass_config or {}
     extra_flags = bisheng.normalize_options(cfg.get(PassConfigKey.TL_DEVICE_COMPILE_FLAGS))
     options = ["-I" + TILELANG_TEMPLATE_PATH, *extra_flags]
+    # CommRW kernels include asccomm/asccomm.h, which is not on bisheng's
+    # default include path. These options take part in the binary cache key.
+    if "tl_commrw::" in code:
+        from tilelang.contrib import comm_sdk
+
+        options += comm_sdk.compile_options()
 
     target_arch = bisheng.get_target_npu_arch(target)
 

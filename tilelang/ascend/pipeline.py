@@ -139,6 +139,13 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     else:
         mod = ascend_transform.AscendSimdVFLowerParallel()(mod)
     mod = ascend_transform.AscendLowerTileOp()(mod)
+    # CommRW primitives stay registered ops through the scheduler; turn them
+    # into tl_commrw:: extern calls once the generic post-schedule lowering
+    # starts (LowerAccessPtr then resolves the pointer arguments they keep).
+    mod = ascend_transform.AscendLowerComm()(mod)
+    # Optional: stamps around the CommRW calls, on the scheduled program
+    # order (no-op unless PassConfigKey.TL_ASCEND_COMM_PROFILE is set).
+    mod = ascend_transform.AscendCommProfile()(mod)
     mod = tilelang.transform.VerifyReducerConsumed()(mod)
 
     mod = tilelang.transform.DecoupleTypeCast()(mod)

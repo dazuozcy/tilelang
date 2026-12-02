@@ -271,6 +271,32 @@ TVM_DLL const Op &ascend_cross_core_set_flag();
 TVM_DLL const Op &ascend_cross_core_wait_flag();
 
 /*!
+ * \brief CommRW one-sided communication issued from AIV cores (T.comm.*).
+ *
+ * Each call carries the device-side arguments of its tl_commrw:: wrapper
+ * followed by access_ptr regions for the scheduler. AscendLowerComm turns them
+ * into call_extern("tl_commrw::<name>") calls after scheduling.
+ *
+ * ascend_comm_write_nbi(channel, dst_remote, src_ptr, bytes, commit, ctx_ptr,
+ *                       scratch_ptr)
+ * ascend_comm_read_nbi(channel, dst_ptr, src_remote, bytes, commit, ctx_ptr,
+ *                      scratch_ptr)
+ * ascend_comm_notify(channel, dst_remote, value, ctx_ptr, scratch_ptr)
+ * ascend_comm_write_notify_nbi(channel, dst_remote, src_ptr, bytes,
+ *                              flag_remote, value, ctx_ptr, scratch_ptr)
+ * ascend_comm_commit(channel, ctx_ptr, scratch_ptr)
+ * ascend_comm_drain(channel, ctx_ptr, scratch_ptr, in_flight_region_ptr...)
+ * ascend_comm_wait_flag(flags_ptr, index, expected, timeout_cycles, ctx_ptr)
+ */
+TVM_DLL const Op &ascend_comm_write_nbi();
+TVM_DLL const Op &ascend_comm_read_nbi();
+TVM_DLL const Op &ascend_comm_notify();
+TVM_DLL const Op &ascend_comm_write_notify_nbi();
+TVM_DLL const Op &ascend_comm_commit();
+TVM_DLL const Op &ascend_comm_drain();
+TVM_DLL const Op &ascend_comm_wait_flag();
+
+/*!
  * \brief Ascend DMA copy from GM to UBuf.
  *
  * ascend_copy_gm_to_ubuf(dst, src, sid, nBurst, burstLen,
