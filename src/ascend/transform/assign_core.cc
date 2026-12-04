@@ -44,6 +44,7 @@
 #include "./auto_schedule/subcore.h"
 #include "./auto_schedule/task_analysis.h"
 #include "ascend/op/utils.h"
+#include "ascend/transform/ascend_pipe.h"
 #include "op/builtin.h"
 #include "op/utils.h"
 #include "support/check.h"
@@ -352,6 +353,11 @@ private:
     }
     if (result != kCoreUnassigned)
       return result;
+    // CommRW submissions are issued by AIV scalar code (the tl_commrw::
+    // wrappers live on the vector core), even when every data region is in GM
+    // and the scratch is not visible to the memory scan.
+    if (FindAscendCommCall(task->stmt).defined())
+      return kCoreVector;
     return GetScalarMemoryMask(task);
   }
 

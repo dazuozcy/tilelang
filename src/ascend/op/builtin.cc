@@ -400,6 +400,106 @@ TIR_DEFINE_TL_BUILTIN(ascend_cross_core_wait_flag)
     .set_attr<TCallEffectKind>("TCallEffectKind",
                                Integer(CallEffectKind::kOpaque));
 
+// CommRW narrow waist. Variable argument lists: every op ends with its template
+// tag and the access_ptr regions the scheduler uses for dependencies.
+TIR_DEFINE_TL_BUILTIN(ascend_comm_init)
+    .set_num_inputs(-1)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
+TIR_DEFINE_TL_BUILTIN(ascend_comm_lock)
+    .set_num_inputs(-1)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
+TIR_DEFINE_TL_BUILTIN(ascend_comm_unlock)
+    .set_num_inputs(-1)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
+TIR_DEFINE_TL_BUILTIN(ascend_comm_write)
+    .set_num_inputs(-1)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
+TIR_DEFINE_TL_BUILTIN(ascend_comm_read)
+    .set_num_inputs(-1)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
+TIR_DEFINE_TL_BUILTIN(ascend_comm_write_value)
+    .set_num_inputs(-1)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
+TIR_DEFINE_TL_BUILTIN(ascend_comm_write_with_notify)
+    .set_num_inputs(-1)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
+TIR_DEFINE_TL_BUILTIN(ascend_comm_write_reduce)
+    .set_num_inputs(-1)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
+TIR_DEFINE_TL_BUILTIN(ascend_comm_atomic_faa)
+    .set_num_inputs(-1)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
+TIR_DEFINE_TL_BUILTIN(ascend_comm_atomic_cas)
+    .set_num_inputs(-1)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
+TIR_DEFINE_TL_BUILTIN(ascend_comm_commit)
+    .set_num_inputs(-1)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
+TIR_DEFINE_TL_BUILTIN(ascend_comm_drain)
+    .set_num_inputs(-1)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
+TIR_DEFINE_TL_BUILTIN(ascend_comm_make_batch_handle)
+    .set_num_inputs(-1)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
+TIR_DEFINE_TL_BUILTIN(ascend_comm_get_handle_ref)
+    .set_num_inputs(-1)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
+TIR_DEFINE_TL_BUILTIN(ascend_comm_batch_commit)
+    .set_num_inputs(-1)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
+TIR_DEFINE_TL_BUILTIN(ascend_comm_wait_flag)
+    .set_num_inputs(-1)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
+// Rank layer of the communication DSL: one node per T.put / T.get ... call,
+// variable argument list (<wrapper arguments>, <regions>); the template tags
+// and the layout are annotations of the call (see builtin.h).
+#define TVM_DEFINE_ASCEND_TEAM_OP(OpName)                                      \
+  TIR_DEFINE_TL_BUILTIN(OpName).set_num_inputs(-1).set_attr<TCallEffectKind>(  \
+      "TCallEffectKind", Integer(CallEffectKind::kOpaque));
+TVM_DEFINE_ASCEND_TEAM_OP(ascend_team_put)
+TVM_DEFINE_ASCEND_TEAM_OP(ascend_team_get)
+TVM_DEFINE_ASCEND_TEAM_OP(ascend_team_put_with_notify)
+TVM_DEFINE_ASCEND_TEAM_OP(ascend_team_put_reduce)
+TVM_DEFINE_ASCEND_TEAM_OP(ascend_team_atomic_add)
+TVM_DEFINE_ASCEND_TEAM_OP(ascend_team_atomic_cas)
+TVM_DEFINE_ASCEND_TEAM_OP(ascend_team_signal)
+TVM_DEFINE_ASCEND_TEAM_OP(ascend_team_wait)
+TVM_DEFINE_ASCEND_TEAM_OP(ascend_team_flush)
+TVM_DEFINE_ASCEND_TEAM_OP(ascend_team_drain)
+#undef TVM_DEFINE_ASCEND_TEAM_OP
+
 TIR_DEFINE_TL_BUILTIN(ascend_copy_gm_to_ubuf)
     .set_num_inputs(11)
     .set_attr<TCallEffectKind>("TCallEffectKind",

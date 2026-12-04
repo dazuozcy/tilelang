@@ -69,6 +69,24 @@ from .frame import Cube, CubeFrame, SimdVF, SimdVFFrame, SimtVF, SimtVFFrame, Ve
 
 from . import simd as simd  # noqa: F401 (exposed as T.simd.*)
 from . import vmi as vmi  # noqa: F401 (exposed as T.vmi.*)
+from . import comm as comm  # noqa: F401 (exposed as T.comm.*: the CommRW narrow waist)
+
+# The Rank layer of the communication DSL: T.put / T.get / ... inside
+# `with T.team_scope(...)`, lowered onto T.comm.* by AscendExpandTeamOps.
+from .comm_sugar import (  # noqa: F401
+    atomic_add,
+    atomic_cas,
+    ctx_layout,
+    drain,
+    flush,
+    get,
+    put,
+    put_reduce,
+    put_with_notify,
+    signal,
+    team_scope,
+    wait,
+)
 
 # Scalar reciprocal sqrt is a frontend composition of common math ops.
 from .math import rsqrt  # noqa: F401
@@ -117,6 +135,19 @@ _ASCEND_API_ALL = (
     "annotate_buffer_addresses",
     "annotate_manual_multi_buffer",
     "annotate_unlimit_memory",
+    "comm",
+    "atomic_add",
+    "atomic_cas",
+    "ctx_layout",
+    "drain",
+    "flush",
+    "get",
+    "put",
+    "put_reduce",
+    "put_with_notify",
+    "signal",
+    "team_scope",
+    "wait",
     "assume_conflict",
     "assume_no_conflict",
     "gemm_blockscaled",

@@ -271,6 +271,108 @@ TVM_DLL const Op &ascend_cross_core_set_flag();
 TVM_DLL const Op &ascend_cross_core_wait_flag();
 
 /*!
+ * \brief The CommRW narrow waist: one op per interface of the CANN CommRW
+ * device API (``T.comm.*``), lowered by AscendLowerComm into one call of the
+ * matching wrapper in ``src/tl_templates/ascend/commrw.h``.
+ *
+ * Every op is
+ * ``tl.ascend_comm_<name>(<wrapper arguments>, <scheduler regions>, tag)``:
+ * the wrapper arguments are those of the wrapper, the ``tl.access_ptr``
+ * regions only carry dependencies for the scheduler and ``tag`` is a string
+ * holding the C++ template arguments ("" for none). AscendLowerComm drops the
+ * regions, turns the tag into ``<...>`` and emits ``tl_commrw::<name><tag>``.
+ *
+ * ascend_comm_init(workspace_ptr, tag) -> comm
+ *
+ * ascend_comm_lock(comm, channel, tag)
+ *
+ * ascend_comm_unlock(comm, channel, tag)
+ *
+ * ascend_comm_write(comm, channel, dst_remote, src_ptr, len, deps..., tag)
+ *
+ * ascend_comm_write(comm, batch, dst_remote, src_ptr, len, deps..., tag)
+ *
+ * ascend_comm_read(comm, channel, dst_ptr, src_remote, len, deps..., tag)
+ *
+ * ascend_comm_read(comm, batch, dst_ptr, src_remote, len, deps..., tag)
+ *
+ * ascend_comm_write_value(comm, channel, dst_remote, value, tag)
+ *
+ * ascend_comm_write_with_notify(comm, channel, dst_remote, src_ptr, len,
+ * notify_remote, notify_value, deps..., tag)
+ *
+ * ascend_comm_write_reduce(comm, channel, dst_remote, src_ptr, count, tag,
+ * deps...)
+ *
+ * ascend_comm_atomic_faa(comm, channel, dst_remote, fetch_ptr, value, tag,
+ * deps...)
+ *
+ * ascend_comm_atomic_cas(comm, channel, dst_remote, fetch_ptr, compare, swap,
+ * deps..., tag)
+ *
+ * ascend_comm_commit(comm, channel, tag)
+ *
+ * ascend_comm_drain(comm, channel, deps..., tag)
+ *
+ * ascend_comm_drain(comm, batch, deps..., tag)
+ *
+ * ascend_comm_make_batch_handle(comm, channel, workspace_ptr, remote_addr,
+ * local_addr, tag) -> batch
+ *
+ * ascend_comm_get_handle_ref(comm, batch, channel_idx, remote_addr, tag) ->
+ * batch
+ *
+ * ascend_comm_batch_commit(comm, batch, deps..., tag)
+ *
+ * ascend_comm_wait_flag(flags_ptr, index, expected, timeout_cycles, tag,
+ * deps...) -> bool
+ *
+ */
+TVM_DLL const Op &ascend_comm_init();
+TVM_DLL const Op &ascend_comm_lock();
+TVM_DLL const Op &ascend_comm_unlock();
+TVM_DLL const Op &ascend_comm_write();
+TVM_DLL const Op &ascend_comm_read();
+TVM_DLL const Op &ascend_comm_write_value();
+TVM_DLL const Op &ascend_comm_write_with_notify();
+TVM_DLL const Op &ascend_comm_write_reduce();
+TVM_DLL const Op &ascend_comm_atomic_faa();
+TVM_DLL const Op &ascend_comm_atomic_cas();
+TVM_DLL const Op &ascend_comm_commit();
+TVM_DLL const Op &ascend_comm_drain();
+TVM_DLL const Op &ascend_comm_make_batch_handle();
+TVM_DLL const Op &ascend_comm_get_handle_ref();
+TVM_DLL const Op &ascend_comm_batch_commit();
+TVM_DLL const Op &ascend_comm_wait_flag();
+
+/*!
+ * \brief The Rank layer of the communication DSL (``T.put``, ``T.get`` ...
+ * inside
+ * ``with T.team_scope(...)``): one node per call, like ``T.copy``.
+ *
+ * Every node is ``tl.ascend_team_<name>(<wrapper arguments>, <regions>)`` where
+ * the wrapper arguments are those of the narrow-waist op it becomes (``comm``
+ * first) and the ``tl.access_ptr`` regions are extra scheduler dependencies.
+ * The template tags and the layout are annotations of the call:
+ * ``tl.team.tag`` / ``tl.team.tag_commit`` (string, queued and committed
+ * form), ``tl.team.nargs``, ``tl.team.inflight`` (index of the argument whose
+ * region stays in flight until the channel drains, -1 for none) and
+ * ``tl.team.shared`` (the channel is driven by several programs).
+ * AscendExpandTeamOps turns the nodes into ``tl.ascend_comm_*`` ops before
+ * the scheduler runs.
+ */
+TVM_DLL const Op &ascend_team_put();
+TVM_DLL const Op &ascend_team_get();
+TVM_DLL const Op &ascend_team_put_with_notify();
+TVM_DLL const Op &ascend_team_put_reduce();
+TVM_DLL const Op &ascend_team_atomic_add();
+TVM_DLL const Op &ascend_team_atomic_cas();
+TVM_DLL const Op &ascend_team_signal();
+TVM_DLL const Op &ascend_team_wait();
+TVM_DLL const Op &ascend_team_flush();
+TVM_DLL const Op &ascend_team_drain();
+
+/*!
  * \brief Ascend DMA copy from GM to UBuf.
  *
  * ascend_copy_gm_to_ubuf(dst, src, sid, nBurst, burstLen,

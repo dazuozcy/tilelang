@@ -90,6 +90,11 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = ascend_transform.UnrollLoopSkipVF()(mod)
     mod = tilelang.transform.Simplify()(mod)
 
+    # Expand the Rank layer of the communication DSL (T.put, T.get, ...) into
+    # CommRW narrow-waist ops here, before layout and AutoSchedule, so the
+    # scheduler sees and orders every primitive it expands to.
+    mod = ascend_transform.AscendExpandTeamOps()(mod)
+
     mod = ascend_transform.AscendLayoutInference()(mod)
     mod = tilelang.transform.ReducerPlanAndMaterialize()(mod)
     LayoutVisual(mod)
@@ -139,6 +144,10 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     else:
         mod = ascend_transform.AscendSimdVFLowerParallel()(mod)
     mod = ascend_transform.AscendLowerTileOp()(mod)
+    # The CommRW narrow waist stays registered ops through the scheduler, which
+    # orders it by its access_ptr regions; turn every op into one tl_commrw::
+    # call (one CommRW template instantiation) in the post-schedule lowering.
+    mod = ascend_transform.AscendLowerComm()(mod)
     mod = tilelang.transform.VerifyReducerConsumed()(mod)
 
     mod = tilelang.transform.DecoupleTypeCast()(mod)

@@ -21,6 +21,8 @@ debug/
 build/
 *dist/
 dist*/
+# source directories that happen to start with "dist" (CommRW host API and examples)
+!distributed/
 wheelhouse/
 __pycache__
 nnfusion.tar.gz

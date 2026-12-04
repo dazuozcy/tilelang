@@ -262,6 +262,34 @@ def AscendLowerTileOp():
     return _ffi_api.AscendLowerTileOp()  # type: ignore
 
 
+def AscendLowerComm():
+    """Lower the CommRW narrow waist (``tl.ascend_comm_*``, ``T.comm.*``) into
+    ``tl_commrw::`` calls.
+
+    Runs after AutoSchedule and ``AscendLowerTileOp``. Each op keeps its
+    device-side arguments, and its string template tag becomes the template
+    argument list of the call, so one op is one CommRW template instantiation.
+    The trailing ``tl.access_ptr`` regions that carried dependencies for the
+    scheduler are dropped. Functions with CommRW calls get the
+    ``tl.ascend_comm`` attribute.
+    """
+    return _ffi_api.AscendLowerComm()  # type: ignore
+
+
+def AscendExpandTeamOps():
+    """Expand the Rank layer of the communication DSL before the scheduler runs.
+
+    Every ``tl.ascend_team_*`` node (``T.put``, ``T.get`` ... written inside
+    ``with T.team_scope(...)``) becomes the narrow-waist ``tl.ascend_comm_*``
+    ops: the transfer is queued, one ``commit`` is inserted at the next flush
+    point (end of the enclosing loop iteration, ``T.flush``, ``T.wait``,
+    ``T.drain``), a shared channel gets ``lock`` / ``unlock`` around its queue
+    and a ``drain`` names the regions posted to its channel. ``T.wait`` is
+    ``T.comm.wait_flag``.
+    """
+    return _ffi_api.AscendExpandTeamOps()  # type: ignore
+
+
 def AscendInsertOOBPadding():
     """Clamp DMA copy OOB tails and emit GM->L1 padding fills before AutoSchedule.
 
@@ -342,6 +370,8 @@ __all__ = [
     "AscendThreadSync",
     "AscendLayoutInference",
     "AscendLowerTileOp",
+    "AscendLowerComm",
+    "AscendExpandTeamOps",
     "AssignCore",
     "AutoSchedule",
     "InsertSync",
