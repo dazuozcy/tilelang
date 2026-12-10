@@ -282,7 +282,12 @@ def copy(  # noqa: A001
             For L1→L0A/L0B, overrides the destination pitch; for L0C→UB/GM,
             overrides the source pitch. Use ``ceildiv(M, 16)`` for A/C and
             ``ceildiv(N, 16)`` for B, including MajorMN transposed loads.
-            May vary at runtime. ``None`` keeps the compact region pitch.
+            May vary at runtime. ``None`` keeps the compact region pitch,
+            i.e. it assumes the written tile has exactly the copied row
+            extent; a drain of a sub-tile from a larger written tile must
+            pass ``l0_pitch`` describing that larger tile. Row-sliced drains
+            are supported for L0C→UB only; L0C→GM still requires a zero row
+            origin.
         l2_cache_ctrl (Optional[Union[int, str]], keyword-only): L2 cache
             control for the GM↔L1 and UB↔GM DMA paths. Accepts the raw integer
             or a cache-policy name (case-insensitive, suffix-matched), e.g.

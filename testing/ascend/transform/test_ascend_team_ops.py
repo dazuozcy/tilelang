@@ -328,6 +328,42 @@ def test_team_scope_rejects_a_ctx_of_another_layout():
         _ctx_kernel(56, channels_per_peer=4, max_peers=16)
 
 
+def _while_team_kernel():
+    """A transfer inside a ``while`` body, the shape of the grouped-tile
+    schedulers' ``while valid()`` loops."""
+
+    @T.prim_func
+    def main(
+        Src: T.Tensor((4, 2, 128), "bfloat16"),
+        Flags: T.Tensor((64,), "int64"),
+        ctx: T.Tensor((56,), "int64"),
+        seq: T.int64,
+    ):
+        with T.MixedKernel(4, sids=1) as (bx, sid):  # noqa: SIM117
+            with T.team_scope(
+                ctx,
+                program=bx,
+                peers=PEERS,
+                windows={"slot": Src, "flags": Flags},
+                channels_per_peer=4,
+            ):
+                w = T.alloc_var("int32")
+                w = 0
+                while w < 2:
+                    T.put_with_notify(1, "slot", 256 * w, Src[bx, 0, :], bx * 2 + w, seq)
+                    w = w + 1
+                T.drain(1)
+
+    return main
+
+
+def test_team_ops_inside_a_while_loop():
+    """The Rank layer is expanded inside ``while`` bodies too, with one
+    doorbell at the end of every iteration, exactly like a ``for`` body."""
+    names = _names(_lower(_while_team_kernel(), auto_schedule=False))
+    assert names == ["init", "write_with_notify", "commit", "drain"]
+
+
 def _bisheng_available():
     try:
         return bool(bisheng.find_bisheng_path())

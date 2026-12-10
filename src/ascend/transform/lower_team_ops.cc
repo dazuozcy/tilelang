@@ -166,6 +166,24 @@ private:
         return Stmt(node);
       }();
     }
+    if (const auto *loop = stmt.as<WhileNode>()) {
+      // Same protocol as a For body: every iteration rings the doorbell at its
+      // end, the transfers it posted stay in flight after the loop. Needed for
+      // comm ops inside the grouped-tile schedulers' ``while valid()`` loops.
+      State inner;
+      Stmt body = ExpandStmt(loop->body, inner);
+      std::vector<Stmt> tail;
+      FlushAll(inner, &tail);
+      for (auto &[key, ch] : inner) {
+        ChannelState &outer = At(state, key);
+        outer.comm = ch.comm;
+        outer.protocol = ch.protocol;
+        outer.inflight = Merge(outer.inflight, ch.inflight);
+      }
+      auto node = CopyOnWrite(loop);
+      node->body = Append(body, tail);
+      return Stmt(node);
+    }
     if (const auto *ite = stmt.as<IfThenElseNode>()) {
       State then_state = state, else_state = state;
       Stmt then_case = ExpandStmt(ite->then_case, then_state);

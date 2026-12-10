@@ -42,10 +42,20 @@ std::string Nd2NzDTypeName(DataType dtype) {
     return "float";
   TVM_FFI_THROW(ValueError)
       << "Unsupported nd2nz dtype: " << dtype
-      << ". The UB scatter supports only float16/bfloat16/float32; add a "
-         "template specialization in src/tl_templates/ascend/nd2nz_copy.h "
-         "to extend it.";
+      << ". The UB scatter supports only float16/bfloat16/float32 and the NZ "
+         "post-copy additionally 8-bit types; add a template specialization "
+         "in src/tl_templates/ascend/nd2nz_copy.h to extend the scatter.";
   return "";
+}
+
+// Element type name recorded on an NZ UB->L1 post-copy. The post-copy is a
+// plain block copy, so unlike the UB scatter it also accepts 8-bit elements.
+std::string Nd2NzPostCopyDTypeName(DataType dtype) {
+  if (dtype.is_float8_e4m3() || dtype.is_float8_e4m3fn())
+    return "float8_e4m3_t";
+  if ((dtype.is_int() || dtype.is_uint()) && dtype.bits() == 8)
+    return dtype.is_uint() ? "uint8_t" : "int8_t";
+  return Nd2NzDTypeName(dtype);
 }
 
 int64_t RequireStaticInt(const PrimExpr &expr, const std::string &what) {
@@ -393,7 +403,7 @@ private:
     PrimExpr dst_pitch = NZPitch(copy.dst, copy.dst_range);
     PrimExpr dst_ptr =
         NZPointer(copy.dst, copy.dst_range, dst_pitch, kAccessWrite);
-    std::string dst_dtype = Nd2NzDTypeName(copy.dst->dtype);
+    std::string dst_dtype = Nd2NzPostCopyDTypeName(copy.dst->dtype);
     auto make_post_copy = [&](PrimExpr source_ptr, PrimExpr src_pitch) {
       return Intrinsic(ascend_nd2nz_post_copy(),
                        {dst_ptr, source_ptr, rows, cols, src_pitch, dst_pitch,

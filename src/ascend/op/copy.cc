@@ -133,13 +133,24 @@ static int GetCCQuantPre(DataType src_dtype, DataType dst_dtype) {
 
 void CheckCompactL0Region(const Buffer &buffer, const Array<Range> &ranges,
                           arith::Analyzer *analyzer,
-                          const std::string &description) {
+                          const std::string &description,
+                          bool allow_aligned_row_origin = false) {
   ICHECK_GE(ranges.size(), 2U)
       << description << " requires a rank >= 2 L0 region for buffer "
       << buffer->name << ", got ranges " << ranges;
   for (size_t i = ranges.size() - 2; i < ranges.size(); ++i) {
     const Range &range = ranges[i];
     PrimExpr zero = make_const(range->min.dtype(), 0);
+    if (i == ranges.size() - 2 && allow_aligned_row_origin &&
+        !analyzer->CanProveEqual(range->min, zero)) {
+      TVM_FFI_CHECK(
+          analyzer->CanProveEqual(
+              FloorMod(range->min, make_const(range->min.dtype(), 16)), zero),
+          ValueError)
+          << description << " requires a row origin aligned to 16 rows; "
+          << "buffer " << buffer->name << " has range " << range << ".";
+      continue;
+    }
     ICHECK(analyzer->CanProveEqual(range->min, zero))
         << description
         << " requires zero-origin trailing matrix dimensions; buffer "
@@ -704,8 +715,15 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
     // has a destination pitch different from the L0C source width.
     PrimExpr dst_row_stride = cast(DataType::Int(32), dst_row.stride);
 
+    const Range &src_row_range = src_range[src_range.size() - 2];
+    PrimExpr row_zero = make_const(src_row_range->min.dtype(), 0);
+    bool sliced_rows = !analyzer->CanProveEqual(src_row_range->min, row_zero);
+    TVM_FFI_CHECK(!sliced_rows || op.l0_pitch.defined(), ValueError)
+        << "Ascend L0C->UB row-sliced source requires an explicit l0_pitch "
+           "describing the whole compact tile; buffer "
+        << op.src->name << " has row range " << src_row_range << ".";
     CheckCompactL0Region(op.src, src_range, analyzer,
-                         "Ascend L0C->UB compact source");
+                         "Ascend L0C->UB compact source", sliced_rows);
     Optional<Layout> compact_src_layout =
         FindLayoutForBuffer(T.layout_map, op.src);
     ICHECK(compact_src_layout.defined() &&
@@ -718,12 +736,20 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
         << "Failed to map L0C->UB source region through layout for buffer "
         << op.src->name;
     loop_src_stride = compact_src_region.outer1->extent * info.row_frac;
+    {
+      With<arith::ConstraintContext> nonempty_origin(analyzer, has_data);
+      TVM_FFI_CHECK(analyzer->CanProve(compact_src_region.outer1->min >= 0),
+                    ValueError)
+          << "Ascend L0C->UB requires a non-negative row origin; buffer "
+          << op.src->name << " has row range " << src_row_range << ".";
+    }
     if (op.l0_pitch.defined()) {
       PrimExpr compact_pitch = op.l0_pitch.value();
       With<arith::ConstraintContext> nonempty_copy(analyzer, has_data);
+      PrimExpr src_row_panel_end =
+          compact_src_region.outer1->min + compact_src_region.outer1->extent;
       TVM_FFI_CHECK(
-          analyzer->CanProve(compact_src_region.outer1->extent <=
-                             compact_pitch) &&
+          analyzer->CanProve(src_row_panel_end <= compact_pitch) &&
               analyzer->CanProve(compact_pitch <= info.outer1,
                                  arith::ProofStrength::kSymbolicBound),
           ValueError)

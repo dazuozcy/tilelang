@@ -868,6 +868,10 @@ private:
           return 4;
         if (dtype && (dtype->value == "half" || dtype->value == "bfloat16_t"))
           return 2;
+        if (dtype && (dtype->value == "float8_e4m3_t" ||
+                      dtype->value == "int8_t" ||
+                      dtype->value == "uint8_t"))
+          return 1;
         return 0;
       };
       if (rows && cols && rows->value > 0 && cols->value > 0 &&

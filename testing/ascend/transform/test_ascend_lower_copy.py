@@ -394,6 +394,60 @@ def test_explicit_l0_pitch_controls_offsets_and_keeps_plane_capacity(v_layout, o
         _equal([drain.args[6]], [pitch * 16])  # Only 16 rows are drained; l0_pitch describes the larger tile.
 
 
+def test_l0c_to_ub_row_slice_uses_mapped_origin_and_explicit_pitch():
+    src = tirx.decl_buffer((128, 64), "float32", name="src", scope="shared.l0c")
+    dst = tirx.decl_buffer((32, 64), "float32", name="dst", scope="shared")
+    after = _lower(
+        src,
+        dst,
+        _region(src, [32, 64], [32, 0]),
+        layouts={src: make_ascend_l0c_layout(src)},
+        l0_pitch=8,
+    )
+    (drain,) = calls(after, "tl.ascend_copy_matrix_cc_to_ub")
+    # Row panel 1 starts at 1 * 16 * 16 elements in the first N panel. The
+    # source pitch describes the whole 128-row tile, not the 32-row drain.
+    _equal([drain.args[1].args[2], *drain.args[3:7]], [512, 64, 32, 64, 128])
+
+
+@pytest.mark.parametrize(
+    "row_origin,pitch,diagnostic",
+    [
+        (32, None, "requires an explicit l0_pitch"),
+        (8, 8, "aligned to 16 rows"),
+        (96, 4, "l0_pitch must cover the source region"),
+        (-16, 4, "requires a non-negative row origin"),
+    ],
+)
+def test_l0c_to_ub_row_slice_validates_origin_and_pitch(row_origin, pitch, diagnostic):
+    src = tirx.decl_buffer((128, 64), "float32", name="src", scope="shared.l0c")
+    dst = tirx.decl_buffer((32, 64), "float32", name="dst", scope="shared")
+    with pytest.raises((ValueError, tvm.error.InternalError), match=diagnostic):
+        _lower(
+            src,
+            dst,
+            _region(src, [32, 64], [row_origin, 0]),
+            layouts={src: make_ascend_l0c_layout(src)},
+            l0_pitch=pitch,
+        )
+
+
+def test_l0c_to_ub_dynamic_row_origin_uses_loop_bound():
+    src = tirx.decl_buffer((128, 64), "float32", name="src", scope="shared.l0c")
+    dst = tirx.decl_buffer((32, 64), "float32", name="dst", scope="shared")
+    i = tirx.Var("i", "int32")
+    after = _lower(
+        src,
+        dst,
+        _region(src, [32, 64], [32 * i, 0]),
+        layouts={src: make_ascend_l0c_layout(src)},
+        l0_pitch=8,
+        wrap=lambda body: tirx.For(i, 0, 4, tirx.ForKind.SERIAL, body),
+    )
+    (drain,) = calls(after, "tl.ascend_copy_matrix_cc_to_ub")
+    _equal([drain.args[1].args[2], drain.args[6]], [512 * i, 128])
+
+
 @pytest.mark.parametrize(
     "src_scope,dst_scope,pitch",
     [
