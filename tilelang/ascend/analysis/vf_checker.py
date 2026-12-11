@@ -189,6 +189,8 @@ class _VFCheckVisitor(PyStmtExprVisitor):
     def visit_call_(self, op: tirx.Call) -> None:
         if isinstance(op.op, tirx.op.Op) and op.op.name.startswith("tl.ascend_comm_"):
             self._check_comm_call(op)
+        if isinstance(op.op, tirx.op.Op) and op.op.name.startswith("tl.ascend_ubmem_"):
+            self._check_ubmem_call(op)
         if op.op.same_as(tirx.op.Op.get("tl.region")) and len(op.args) >= 2:
             buffer_load = op.args[0]
             access_mask = op.args[1]
@@ -221,6 +223,23 @@ class _VFCheckVisitor(PyStmtExprVisitor):
                     "Use T.Vector(vector=1), guard the call with `if sid == 0:`, or give each AIV its own "
                     "channel by making the channel index depend on `sid` (e.g. ch=bx * 2 + sid with "
                     "T.comm.configure(channels_per_peer=2 * blocks))."
+                )
+
+    def _check_ubmem_call(self, call: tirx.Call) -> None:
+        """UB_MEM direct DMA/scalar access is AIV scalar work, not SIMD work."""
+        if self.inside_vf:
+            raise ValueError(
+                "[TileLang Semantic Check] "
+                f"T.symm call '{call.op.name}' inside a SIMD_VF/SIMT_VF block is not allowed. "
+                "UB_MEM direct submission is scalar AIV work; move it outside the VF block."
+            )
+        if self.vector_blocks:
+            _, multi_aiv, _, _ = self.vector_blocks[-1]
+            if multi_aiv:
+                raise ValueError(
+                    "[TileLang Semantic Check] "
+                    f"T.symm call '{call.op.name}' requires single-AIV execution in phase 1. "
+                    "Use T.Vector(vector=1); aggregate multi-AIV release is not yet supported."
                 )
 
     def visit_buffer_store_(self, op: BufferStore) -> None:

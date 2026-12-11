@@ -44,11 +44,15 @@ is tuned. Device correctness results and performance experiments are recorded in
 
 import os
 
+from tilelang.ascend.language.comm import resolve_wait_timeout
+
 __all__ = ["build_kernel"]
 
 BLOCK_N = 256
 _TRACE_SLOTS = 64
-_WAIT_TIMEOUT = int(os.environ.get("MEGA_WAIT_TIMEOUT", "0"))
+# Same normalization as the automatic kernel, so ``MEGA_WAIT_TIMEOUT=0`` means
+# the same thing on the CommRW and UB_MEM paths.
+_WAIT_TIMEOUT = resolve_wait_timeout(os.environ.get("MEGA_WAIT_TIMEOUT", "0"))
 _TWO_AIV = os.environ.get("MEGA_TWO_AIV", "1") != "0"
 _W4_ROWS = int(os.environ.get("MEGA_W4_ROWS", "256"))
 _W4_KG = int(os.environ.get("MEGA_W4_KG", "1"))
@@ -121,7 +125,7 @@ def build_kernel(
     h64, i64 = h // 64, i // 64
     e0 = rank * e
     cap = buf.capacity
-    rows = -(-t // blocks)
+    rows = getattr(buf, "_token_rows", -(-t // blocks))
     fl = buf._flags_layout
     bm, bn, bk, mm, mn, mk = cfg.block_m, cfg.block_n, cfg.block_k, cfg.mad_m, cfg.mad_n, cfg.mad_k
     if h % bk or i % bk or (2 * i) % bn or h % bn:

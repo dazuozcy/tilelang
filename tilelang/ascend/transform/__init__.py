@@ -276,6 +276,11 @@ def AscendLowerComm():
     return _ffi_api.AscendLowerComm()  # type: ignore
 
 
+def AscendLowerUBMem():
+    """Lower ``T.symm.*`` to synchronous ``tl_ubmem::`` MTE/scalar calls."""
+    return _ffi_api.AscendLowerUBMem()  # type: ignore
+
+
 def AscendExpandTeamOps():
     """Expand the Rank layer of the communication DSL before the scheduler runs.
 

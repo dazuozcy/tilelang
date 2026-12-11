@@ -11,30 +11,33 @@ Routed experts are split evenly over the ranks (expert ``e`` lives on rank
 ``e // (num_experts // world)``). Inside the kernel, every block walks these
 phases:
 
-1. ``ready``: tell the peers that this rank's inputs are in GM; pull the peers'
-   routing tables (``topk_idx`` / ``topk_weights``) for this block's token share.
+1. ``ready``: release this rank's input windows to the peers; pull the peers'
+   routing tables (``topk_idx`` / ``topk_weights``) for this block's token share
+   through local UB with ``T.symm.get``.
 2. Count, per local expert, the routes that land in this rank's expert range
    (two passes over the routing tables, no atomics: pass 1 counts per block,
    pass 2 places each row).
 3. Dispatch: pull the fp8 row and its scale row of every routed token from its
-   source rank (``T.get``) into the expert's rows (a compact
-   256-aligned slot per local expert, the row order inside it is arbitrary).
+   source rank through local UB with ``T.symm.get`` into the expert's rows (a
+   compact 256-aligned slot per local expert, the row order inside it is arbitrary).
 4. Linear1 as an m-grouped block-scaled GEMM over the local experts, with a
    SwiGLU + fp8 (UE8M0) quantization epilogue: gate and up weights are
    interleaved per 128 columns so that one 256-wide output tile holds both.
 5. Linear2, the same GEMM shape, epilogue bf16, into ``L2Y``.
 6. Combine: every row of ``L2Y`` belongs to one (source rank, token, slot); the
-   block that owns the row pushes it to the source rank's ``combine`` window
-   with a notification (``T.put_with_notify``), or copies it there directly for
-   local experts.
+   block that owns the row stages it in UB, pushes it with ``T.symm.put`` to the
+   source rank's ``combine`` window and publishes its flag with a release store.
+   Rows of local experts stay in ``L2Y``.
 7. Reduce: for every local token, sum the ``topk`` combine rows (weighted by
    ``topk_weights``) in fp32, optionally add the shared experts and apply
    RMSNorm, and store ``y``.
 
-Synchronization is the DSL's flag words with a per-launch sequence number
-(``seq``): every rank must launch the same sequence of calls. Cross-block
-barriers inside the kernel are flag words too (block ``bx`` posts ``seq`` and
-every block waits for all of them).
+The communication data plane is UB_MEM direct (``T.symm``), not CommRW: bulk
+transfers are synchronous local-UB/remote-GM DMA, and flags use release stores
+and acquire waits. Every flag carries the per-launch sequence number (``seq``),
+so every rank must launch the same sequence of calls. Cross-block barriers
+inside the kernel use the same local flag protocol (block ``bx`` posts ``seq``
+and every block waits for all of them).
 
 Differences from DeepGEMM-Ascend that are intentional (see the module docstring
 of ``transform_weights_for_mega_moe``): compute and communication run in
@@ -47,6 +50,8 @@ import time
 import os
 import torch
 
+from tilelang.ascend.language.comm import resolve_wait_timeout
+
 __all__ = [
     "BLOCK_N",
     "SymmBuffer",
@@ -58,13 +63,13 @@ BLOCK_N = 256  # Linear1 output tile: 128 gate + 128 up columns
 
 # Debug aid (``MEGA_TRACE=1``): every wait records the flag value it returned with and
 # its flag index into ``Trace[block, 128]``.
-# ``MEGA_WAIT_TIMEOUT`` bounds every wait in cycles (0: unbounded, the default). A bounded
-# wait is a correctness hole: the ranks launch the same call at different times (seconds to
-# minutes on a cache miss, as the compile times differ), and a rank that gives up waiting
-# for the peer's ``ready`` goes on to read the peer's windows before they hold this call's
-# data. A lost peer is a hang then, which the caller's own timeout has to handle.
+# UB_MEM waits require a finite cycle budget, so ``MEGA_WAIT_TIMEOUT=0`` resolves to the
+# same effectively unbounded count the old CommRW path means by it: ranks can finish a
+# cache-miss compilation minutes apart, and timing out a ``ready`` wait would otherwise let
+# a rank consume the previous call's windows. Set ``MEGA_WAIT_TIMEOUT`` to a smaller
+# positive value for bounded debugging.
 _TRACE = bool(os.environ.get("MEGA_TRACE"))
-_WAIT_TIMEOUT = int(os.environ.get("MEGA_WAIT_TIMEOUT", "0"))
+_WAIT_TIMEOUT = resolve_wait_timeout(os.environ.get("MEGA_WAIT_TIMEOUT", "0"))
 _TRACE_SLOTS = 64
 # FP4 weights expanded to FP8 inside the kernel (the default): the routed weights stay packed (half the
 # device memory and half the weight traffic) and the vector core of every block expands each tile on its
@@ -96,6 +101,24 @@ _SILU_ROWS = int(os.environ.get("MEGA_SILU_ROWS", "32"))
 # (7.86 ms vs 7.28 ms) with the old fp32 staging: the extra MAD tiles and L0C -> UB copies cost more than the
 # deeper prefetch gains.
 _EP_ROWS = int(os.environ.get("MEGA_EP_ROWS", "128"))
+# Rows one combine push group stages and publishes together. Batching alone measured flat (13484 ->
+# 13439 us at 4096 tokens): the AutoSchedule keeps an MTE3 -> scalar dependency around every row's DMA
+# whatever the transport does, so removing the wrapper's own pipe barrier buys nothing. What a group
+# does remove is one release fence per row -- see _GROUP_FENCE -- and it keeps the row's staging
+# buffer from being re-read per transfer. 4 rows cost 40 KiB of UB at H=5120; 1 restores the
+# one-row-per-transfer sequence. Destinations stay scattered (token * k + slot).
+_COMBINE_ROWS = int(os.environ.get("MEGA_COMBINE_ROWS", "4"))
+# 0 keeps one release fence (DSB_DDR) per flag store; 1 hoists it so a whole push group publishes
+# its flags after a single barrier. The payload DMA of every row is already drained by the group's
+# pipe barrier, so the flags stay ordered after their data either way.
+_GROUP_FENCE = int(os.environ.get("MEGA_GROUP_FENCE", "1"))
+# The transport parameters the reference differs on were both measured away. An
+# ``asc_load_l2_cache_mode`` hint for the dispatch pull's GM -> UB leg (1, 4) and a 64-cycle backoff
+# between flag polls (``comm::backoff()`` in the reference) each changed nothing within +-1%: the
+# wait is not the critical path, and the L2 hint cannot speed an in-flight DMA. The bottleneck is
+# that AutoSchedule chains every row through the scalar pipe, not the transport settings (see
+# tmp/UBMEM_PERF_NOTES.md). The example therefore keeps the wrapper defaults; ``symm.py`` still
+# exposes ``cache=`` and ``backoff=`` as DSL capability.
 # the in-kernel expansion yields value / 64 (measured on hardware)
 WINDOWS = ("x", "xsf", "topk", "topkw", "combine", "flags")  # symmetric windows, in ctx order
 
@@ -178,7 +201,9 @@ class SymmBuffer:
         # Rows of one rank's experts at most: every route of every rank lands here,
         # plus the 256-row alignment gap of every local expert.
         self.capacity = num_max_tokens_per_rank * world * num_topk + 256 * self.num_local_experts
-        self.ctx = None
+        self.ctx = None  # UB_MEM direct context used by the automatic kernel
+        self._commrw_ctx = None  # legacy opt-in manual kernel only
+        self._ctx_transport = "ubmem_direct"
         self._scratch = None
         self._kernel = None
 
@@ -191,12 +216,16 @@ class SymmBuffer:
         self._combine = group.zeros((tokens * topk, hidden), torch.bfloat16, tag="combine")
         # flag words: ready[world], reads_done[world * blocks], barrier[NB * blocks], slot[tokens * topk]
         self._num_blocks = _num_blocks(tokens)
-        # Every block drives its own channel to every peer (``T.team_scope`` below
-        # reads ``channels_per_peer`` channels of the ctx table).
-        if group.channels_per_peer < self._num_blocks:
+        self._token_rows = _token_window_rows(tokens, self._num_blocks, topk)
+        # UB_MEM resolves every peer window through one Host channel per peer, so the automatic
+        # kernel needs no per-block channel. Only the legacy manual pipeline's CommRW protocol
+        # reads one channel per block, and that is exactly when the buffer also carries its
+        # progress words.
+        self.manual_enabled = _manual_buffer_enabled(self)
+        if self.manual_enabled and group.channels_per_peer < self._num_blocks:
             raise ValueError(
                 f"the CommGroup was created with channels_per_peer={group.channels_per_peer}, "
-                f"but this buffer runs {self._num_blocks} blocks and needs one channel per block"
+                f"but the manual pipeline runs {self._num_blocks} blocks and needs one channel per block"
             )
         self.channels_per_peer = group.channels_per_peer
         self._flags_layout = _FlagLayout(
@@ -231,6 +260,7 @@ class SymmBuffer:
         """Drop this owner's references; the group keeps the registered memory."""
         self.group = None
         self.ctx = None
+        self._commrw_ctx = None
         self._kernel = None
         self._scratch = None
 
@@ -240,20 +270,55 @@ class SymmBuffer:
         return self._scratch
 
     def _get_ctx(self) -> torch.Tensor:
+        """Context of the kernel currently being built or launched.
+
+        The default automatic implementation is entirely UB_MEM direct. The
+        separately opt-in manual implementation remains on its validated
+        CommRW protocol and therefore owns an isolated context/address table.
+        """
+        windows = {name: self._regs[name] for name in WINDOWS}
+        if self._ctx_transport == "commrw":
+            if self._commrw_ctx is None:
+                self._commrw_ctx = self.group.make_ctx(windows, transport="commrw")
+            return self._commrw_ctx
         if self.ctx is None:
-            self.ctx = self.group.make_ctx({name: self._regs[name] for name in WINDOWS})
+            self.ctx = self.group.make_ctx(windows, transport="ubmem_direct")
         return self.ctx
 
 
 def _num_blocks(num_max_tokens_per_rank: int) -> int:
     """Persistent blocks: one per AI core, at most one per token row.
 
-    The token windows of the blocks are ``ceil(capacity / blocks)`` rows; the
-    last windows are shorter (or empty): ``MEGA_BLOCKS`` overrides the count.
+    The token windows of the blocks are ``_token_window_rows`` rows; the last
+    windows are shorter (or empty): ``MEGA_BLOCKS`` overrides the count.
     """
     cores = torch.npu.get_device_properties(torch.npu.current_device()).cube_core_num
     override = int(os.environ.get("MEGA_BLOCKS", "0"))  # A/B tests
     return override or min(int(cores), max(num_max_tokens_per_rank, 1))
+
+
+def _routing_align_tokens(topk: int) -> int:
+    """Tokens whose ``4 * topk``-byte routing rows make one 32-byte DMA quantum.
+
+    ``ubmem_direct`` bulk transfers must start on a 32-byte boundary. A piece of
+    ``n`` tokens starting at token ``q`` therefore needs ``q * 4 * topk % 32 == 0``
+    for every ``q`` a block may use, i.e. ``q`` a multiple of this value.
+    """
+    row_bytes = 4 * max(int(topk), 1)
+    return 32 // math.gcd(32, row_bytes)
+
+
+def _token_window_rows(t: int, blocks: int, topk: int) -> int:
+    """Static rows of one block's token window, DMA-aligned when the capacity allows.
+
+    The result is always at least ``ceil(t / blocks)``, so the windows still cover
+    every token. When ``t`` itself is not a multiple of the alignment, a window
+    start cannot be aligned for a dynamic block id; the kernel then uses the
+    scalar (unaligned) UB_MEM reads instead.
+    """
+    rows = -(-max(int(t), 1) // max(int(blocks), 1))
+    align = _routing_align_tokens(topk)
+    return -(-rows // align) * align if t % align == 0 else rows
 
 
 class _FlagLayout:
@@ -319,6 +384,7 @@ def _allocate_scratch(buf: SymmBuffer):
     e, h, i = buf.num_local_experts, buf.hidden, buf.intermediate_hidden
     t, k, blocks = buf.num_max_tokens_per_rank, buf.num_topk, buf._num_blocks
     cap = buf.capacity
+    rows = buf._token_rows
     npu = torch.device("npu", torch.npu.current_device())
     shared = buf.num_shared_experts
     si = shared * i
@@ -338,8 +404,8 @@ def _allocate_scratch(buf: SymmBuffer):
         "l2_x": torch.empty((cap, i), dtype=torch.float8_e4m3fn, device=npu),
         "l2_sf": torch.empty((i // 64, cap), dtype=torch.int16, device=npu),
         "l2_y": torch.empty((cap, h), dtype=torch.bfloat16, device=npu),
-        "topk_stage": torch.empty((blocks, -(-t // blocks), k), dtype=torch.int32, device=npu),
-        "topkw_stage": torch.empty((blocks, -(-t // blocks), k), dtype=torch.float32, device=npu),
+        "topk_stage": torch.empty((blocks, rows, k), dtype=torch.int32, device=npu),
+        "topkw_stage": torch.empty((blocks, rows, k), dtype=torch.float32, device=npu),
         "zero_h": zeros(h, dtype=torch.float32),
         "zero_row": zeros(h, dtype=torch.bfloat16),
         "topk_local": None,
@@ -578,7 +644,9 @@ def build_kernel(
     h64, i64 = h // 64, i // 64
     e0 = rank * e
     cap = buf.capacity
-    rows = -(-t // blocks)  # every block's token window (static upper bound; the last ones are shorter)
+    rows = buf._token_rows  # every block's token window (last ones are shorter)
+    # Bulk routing reads are legal only when every window start is 32-byte aligned.
+    bulk_routing = t % _routing_align_tokens(k) == 0 and 16 % _routing_align_tokens(k) == 0
     fl = buf._flags_layout
     bm, bn, bk, mm, mn, mk = cfg.block_m, cfg.block_n, cfg.block_k, cfg.mad_m, cfg.mad_n, cfg.mad_k
     two_aiv = _TWO_AIV and w4 and not with_shared
@@ -614,8 +682,11 @@ def build_kernel(
 
     @T.macro
     def wait(Flags, Trace, tr_ub, bx, n, idx, expected, data):
-        """``T.wait``; with the tracer on, also what the flag held when it returned."""
-        T.wait(idx, expected, data=data, timeout_cycles=_WAIT_TIMEOUT)
+        """Acquire a local UB_MEM flag; optionally record what the tracer observed."""
+        T.symm.wait_until(
+            Flags[idx], cmp="ge", value=expected, order="acquire", timeout_cycles=_WAIT_TIMEOUT,
+            data=data,
+        )
         if trace:  # through UB so that the stores stay on the AIV (no cross-core events)
             value = T.alloc_var("int32", init=0)
             value = T.min(Trace[bx, n], T.Cast("int32", Flags[idx]))
@@ -635,10 +706,11 @@ def build_kernel(
         wait per block that ``consumed`` orders before the next reads. The
         store reads ``seq`` from UB so that it stays on the AIV (a statement
         on global memory only is replayed by the AIC too, which costs three
-        cross-core event ids per barrier instead of one).
+        cross-core event ids per barrier instead of one). The explicit release
+        and acquire fences replace CommRW's flag protocol.
         """
         wait(Flags, Trace, tr_ub, bx, nwait(), fl.barrier + idx * blocks + bx, seq - 1, [*produced, Flags])
-        Flags[fl.barrier + idx * blocks + bx] = seq_ub[0]  # via UB: an AIV-only statement
+        T.symm.store(Flags[fl.barrier + idx * blocks + bx], seq_ub[0], order="release", data=Flags)
         for q in range(blocks):
             wait(Flags, Trace, tr_ub, bx, nwait(), fl.barrier + idx * blocks + q, seq, consumed)
 
@@ -895,21 +967,38 @@ def build_kernel(
             aiv0_guard = (sid == 0) if two_aiv else True
             aiv1_guard = (sid == 1) if two_aiv else True
             grouped_sched = GroupedAiv0 if two_aiv else Grouped
-            with T.team_scope(
+            # Flat full-allocation views make every remote payload region a single
+            # contiguous dimension. They alias the registered tensors exactly;
+            # only the transport view changes, not the compute/scratch layout.
+            x_window = T.view(X, (world * t * h,), dtype="float8_e4m3fn")
+            xsf_window = T.view(XSF, (world * t * h64,), dtype="int16")
+            topk_window = T.view(TopkIdx, (world * t * k,), dtype="int32")
+            topkw_window = T.view(TopkW, (world * t * k,), dtype="float32")
+            combine_window = T.view(Combine, (t * k * h,), dtype="bfloat16")
+            with T.symm.scope(
                 ctx,
-                program=bx,
                 peers=peers,
-                channels_per_peer=buf.channels_per_peer,
-                windows={"x": X, "xsf": XSF, "topk": TopkIdx, "topkw": TopkW, "combine": Combine, "flags": Flags},
+                windows={"x": x_window, "xsf": xsf_window, "topk": topk_window, "topkw": topkw_window, "combine": combine_window, "flags": Flags},
             ):
                 # ---- phase 1: ready + routing tables of the peers -------------------
                 t_begin = rows * bx
                 rt = T.alloc_var("int32", init=0)
                 rt = T.max(T.ceildiv(num_tokens, blocks), 1)  # this block's token share (>= 1 keeps the loops simple)
                 my_tokens = T.min(rows, T.max(num_tokens - t_begin, 0))  # tokens of this block's window ``[t_begin, t_begin + rows)``
-                # Local rows go through UB: a dynamic GM row cannot be a scalar store target.
+                # UB_MEM bulk DMA is local-UB <-> remote-GM. These buffers stage
+                # dispatch rows, routing pieces and outgoing combine rows;
+                # their GM destinations/sources remain the original scratch ABI.
+                # UB staging rows stay 32-byte aligned only when the row pitch is;
+                # otherwise keep one row per group (the put would trap on device).
+                cr = _COMBINE_ROWS if (2 * h) % 32 == 0 else 1
+                combine_meta = T.alloc_shared((cr * 3,), "int32")  # (p, tt, s) of one group, so Meta is read once per row
                 x_ub = T.alloc_shared((h,), "float8_e4m3fn")
                 sf_ub_row = T.alloc_shared((h64,), "int16")
+                combine_ub = T.alloc_shared((cr * h,), "bfloat16")  # flat: each row slices to the remote [h] shape
+                topk_ub = T.alloc_shared((16, k), "int32")
+                topkw_ub = T.alloc_shared((16, k), "float32")
+                topk_ub_remote = T.view(topk_ub, (16 * k,), dtype="int32")
+                topkw_ub_remote = T.view(topkw_ub, (16 * k,), dtype="float32")
                 # Per-expert scalar state lives in UB: a scalar read-modify-write on
                 # global memory (``Counts[bx, e] += 1``) loses updates on this chip.
                 cnt_ub = T.alloc_shared((e,), "int32")
@@ -922,19 +1011,36 @@ def build_kernel(
                 if aiv1_guard:
                     seq_ub[0] = seq
                     for p in peers:
-                        T.signal(p, fl.ready + rank, seq)
+                        T.symm.store(
+                            T.peer("flags", p)[fl.ready + rank],
+                            seq,
+                            order="release",
+                            data=[X, XSF, TopkIdx, TopkW],
+                        )
                     for p in peers:
                         wait(Flags, Trace, tr_ub, bx, nwait(), fl.ready + p, seq, None)
-                        # The window may end past the peer's rows: read 16-token pieces, the tail token by token.
+                        # Read 16-token pieces through UB. A piece may include stale rows past
+                        # num_tokens, but never past the registered capacity; only valid_topk rows
+                        # reach TopkStage. ``bulk_routing`` proves both the piece start and length
+                        # 32-byte aligned. The capacity tail, and unalignable configurations, use
+                        # scalar UB_MEM loads instead of an out-of-bounds or unaligned DMA.
                         for tt0 in T.serial(T.ceildiv(my_tokens, 16)):
-                            if tt0 * 16 + 16 <= my_tokens:
-                                T.get(p, "topk", (p * t + t_begin + tt0 * 16) * k * 4, TopkStage[bx, tt0 * 16 : tt0 * 16 + 16, :])
-                                T.get(p, "topkw", (p * t + t_begin + tt0 * 16) * k * 4, TopkwStage[bx, tt0 * 16 : tt0 * 16 + 16, :])
+                            valid_topk = T.min(16, my_tokens - tt0 * 16)
+                            if bulk_routing and t_begin + tt0 * 16 + 16 <= t:
+                                src0 = t_begin + tt0 * 16
+                                remote0 = (p * t + src0) * k
+                                T.symm.get(topk_ub_remote, T.peer("topk", p)[remote0 : remote0 + 16 * k])
+                                T.symm.get(topkw_ub_remote, T.peer("topkw", p)[remote0 : remote0 + 16 * k])
+                                T.copy(topk_ub[0:valid_topk, :], TopkStage[bx, tt0 * 16 : tt0 * 16 + valid_topk, :])
+                                T.copy(topkw_ub[0:valid_topk, :], TopkwStage[bx, tt0 * 16 : tt0 * 16 + valid_topk, :])
                             else:
-                                for tt in T.serial(my_tokens - tt0 * 16):
-                                    T.get(p, "topk", (p * t + t_begin + tt0 * 16 + tt) * k * 4, TopkStage[bx, tt0 * 16 + tt, :])
-                                    T.get(p, "topkw", (p * t + t_begin + tt0 * 16 + tt) * k * 4, TopkwStage[bx, tt0 * 16 + tt, :])
-                        T.drain(p)
+                                for tt in T.serial(valid_topk):
+                                    src = t_begin + tt0 * 16 + tt
+                                    dst = tt0 * 16 + tt
+                                    for s in range(k):
+                                        remote = (p * t + src) * k + s
+                                        TopkStage[bx, dst, s] = T.symm.load(T.peer("topk", p)[remote])
+                                        TopkwStage[bx, dst, s] = T.symm.load(T.peer("topkw", p)[remote])
                 if aiv1_guard:
                     # ---- phase 2: counts per local expert (pass 1) -----------------------
                     for ee in T.serial(e):
@@ -979,8 +1085,16 @@ def build_kernel(
                         T.ascend_pipe_barrier("PIPE_S")
                 if aiv1_guard:
                     # ---- phase 4: dispatch (pass 2): pull fp8 rows and scale rows --------
-                    for p in range(world):
+                    # Unrolled per source rank (``[*range]``, not a TIR loop): a static peer resolves the
+                    # window offset from the value bound at scope entry. A dynamic ``p`` re-reads ctx -- a
+                    # dcache-bypass GM load plus a guard -- on every one of the ~9k pulled rows.
+                    pulled = T.alloc_var("int32", init=0)
+                    for p in [*range(world)]:
                         for tt in T.serial(my_tokens):  # only the caller's tokens, not the stale tail of the capacity
+                            # One token's row is identical for all its slots, so the window pull happens once
+                            # per (source rank, token): a token routed to several local experts would otherwise
+                            # repeat a 5 KiB remote transfer (and its MTE2 leg) per slot.
+                            pulled = 0
                             for s in [*range(k)]:
                                 expert = TopkStage[bx, tt, s] if p != rank else TopkIdx[rank, t_begin + tt, s]
                                 if expert >= e0 and expert < e0 + e:
@@ -991,17 +1105,27 @@ def build_kernel(
                                     Meta[row, 2] = s
                                     if p == rank:
                                         RowOf[t_begin + tt, s] = row
-                                    if p != rank:
-                                        T.get(p, "x", (p * t + t_begin + tt) * h, RecvX[row, :])
-                                        T.get(p, "xsf", (p * t + t_begin + tt) * h64 * 2, RecvSF[row, :])
-                                    else:
-                                        T.copy(X[rank, t_begin + tt, :], x_ub[:])
-                                        T.copy(x_ub[:], RecvX[row, :])
-                                        T.copy(XSF[rank, t_begin + tt, :], sf_ub_row[:])
-                                        T.copy(sf_ub_row[:], RecvSF[row, :])
+                                    if pulled == 0:
+                                        if p != rank:
+                                            src = t_begin + tt
+                                            remote_x = (p * t + src) * h
+                                            T.symm.get(x_ub, T.peer("x", p)[remote_x : remote_x + h])
+                                            if (h64 * 2) % 32 == 0:
+                                                remote_sf = (p * t + src) * h64
+                                                T.symm.get(sf_ub_row, T.peer("xsf", p)[remote_sf : remote_sf + h64])
+                                            else:
+                                                # Small hidden sizes can make one scale row smaller than
+                                                # the 32-byte DMA quantum; retain them via scalar UB_MEM.
+                                                for c in range(h64):
+                                                    sf_ub_row[c] = T.symm.load(T.peer("xsf", p)[(p * t + src) * h64 + c])
+                                        else:
+                                            T.copy(X[rank, t_begin + tt, :], x_ub[:])
+                                            T.copy(XSF[rank, t_begin + tt, :], sf_ub_row[:])
+                                        pulled = 1
+                                    T.copy(x_ub[:], RecvX[row, :])
+                                    T.copy(sf_ub_row[:], RecvSF[row, :])
                     for p in peers:
-                        T.drain(p)
-                        T.signal(p, fl.reads + rank * blocks + bx, seq)
+                        T.symm.store(T.peer("flags", p)[fl.reads + rank * blocks + bx], seq, order="release")
                 if stage >= 2:
                     if aiv1_guard:
                         barrier(
@@ -1187,15 +1311,59 @@ def build_kernel(
                             if tot > 0:
                                 start = Grouped[ee] - tot
                                 off = ((bx - start) % blocks + blocks) % blocks
-                                for rr in T.serial(T.max(T.ceildiv(tot - off, blocks), 0)):
-                                    row = start + off + rr * blocks
-                                    p = Meta[row, 0]
-                                    tt = Meta[row, 1]
-                                    s = Meta[row, 2]
-                                    if p != rank:
-                                        T.put_with_notify(p, "combine", (tt * k + s) * h * 2, L2Y[row, :], fl.slot + tt * k + s, seq)
-                        for p in peers:
-                            T.drain(p)
+                                nrows = T.max(T.ceildiv(tot - off, blocks), 0)
+                                # Group ``cr`` rows per push. Their destinations (tt * k + s) are
+                                # scattered, so each row still needs its own DMA, but the group
+                                # shares one MTE3 pipe barrier: the writes go out asynchronously
+                                # and only the release stores below wait for their completion.
+                                for base in T.serial(T.ceildiv(nrows, cr)):
+                                    cnt = T.min(cr, nrows - base * cr)
+                                    for j in [*range(cr)]:
+                                        if j < cnt:
+                                            row = start + off + (base * cr + j) * blocks
+                                            combine_meta[j * 3] = Meta[row, 0]
+                                            combine_meta[j * 3 + 1] = Meta[row, 1]
+                                            combine_meta[j * 3 + 2] = Meta[row, 2]
+                                            if Meta[row, 0] != rank:
+                                                T.copy(L2Y[row, :], combine_ub[j * h : (j + 1) * h])
+                                    for j in [*range(cr)]:
+                                        if j < cnt:
+                                            p = combine_meta[j * 3]
+                                            if p != rank:
+                                                tt = combine_meta[j * 3 + 1]
+                                                s = combine_meta[j * 3 + 2]
+                                                remote = (tt * k + s) * h
+                                                # One branch per declared peer: with a static peer rank the DSL
+                                                # uses the window offset bound at scope entry instead of re-reading
+                                                # ctx (a dcache-bypass GM load) and re-validating the peer per row.
+                                                for peer in peers:
+                                                    if p == peer:
+                                                        T.symm.put(
+                                                            T.peer("combine", peer)[remote : remote + h],
+                                                            combine_ub[j * h : (j + 1) * h],
+                                                            sync=cr == 1,
+                                                        )
+                                    if cr > 1:
+                                        T.symm.sync_pipe("put")
+                                        if _GROUP_FENCE:
+                                            # One release fence publishes the whole drained group; every
+                                            # per-row release store below would repeat a full data barrier
+                                            # that nothing orders against.
+                                            T.symm.fence()
+                                    for j in [*range(cr)]:
+                                        if j < cnt:
+                                            p = combine_meta[j * 3]
+                                            if p != rank:
+                                                tt = combine_meta[j * 3 + 1]
+                                                s = combine_meta[j * 3 + 2]
+                                                for peer in peers:
+                                                    if p == peer:
+                                                        T.symm.store(
+                                                            T.peer("flags", peer)[fl.slot + tt * k + s],
+                                                            seq,
+                                                            order="relaxed" if (cr > 1 and _GROUP_FENCE) else "release",
+                                                            data=combine_ub[j * h : (j + 1) * h],
+                                                        )
                 if shared:
                     # ---- shared experts: every block owns its token rows outright ---------
                     # Block ``bx`` runs Linear1 + SwiGLU + quant + Linear2 over its own rows
@@ -1494,6 +1662,9 @@ def fp8_fp4_mega_moe(
         w4=w4,
         low_latency=bool(low_latency),
     )
+    # Keep the experimental manual kernel's old ABI isolated. All automatic
+    # kernels, including every manual-fallback configuration, use UB_MEM direct.
+    buf._ctx_transport = "commrw" if manual else "ubmem_direct"
     key = (
         str(y.dtype),
         with_rms,
@@ -1504,6 +1675,8 @@ def fp8_fp4_mega_moe(
         (_W4_ROWS, _W4_KG, _W4_DB, _W4_ESTAGES) if w4 else None,
         _SILU_ROWS,
         _EP_ROWS,
+        _COMBINE_ROWS,
+        _GROUP_FENCE,
         _Config.mad_m,
         manual,
     )

@@ -346,6 +346,35 @@ TVM_DLL const Op &ascend_comm_batch_commit();
 TVM_DLL const Op &ascend_comm_wait_flag();
 
 /*!
+ * \brief UB_MEM direct transport (``T.symm.*``).
+ *
+ * Bulk operations name a remote VA and a local UB region. Scalar operations
+ * have local-pointer and remote-VA variants. All variants carry scheduler-only
+ * regions before their final C++ template tag and lower to ``tl_ubmem`` after
+ * AutoSchedule; they never create CommRW channel state.
+ */
+TVM_DLL const Op &ascend_ubmem_put();
+TVM_DLL const Op &ascend_ubmem_get();
+TVM_DLL const Op &ascend_ubmem_load();
+TVM_DLL const Op &ascend_ubmem_load_local();
+TVM_DLL const Op &ascend_ubmem_store();
+TVM_DLL const Op &ascend_ubmem_store_local();
+TVM_DLL const Op &ascend_ubmem_wait_until();
+TVM_DLL const Op &ascend_ubmem_wait_until_local();
+TVM_DLL const Op &ascend_ubmem_test();
+TVM_DLL const Op &ascend_ubmem_test_local();
+
+/*!
+ * \brief Publish a Host-visible failure status, then trap.
+ *
+ * ascend_ubmem_fail_status(violated, ctx, code) writes ``code`` into the
+ * reserved ctx word 6 before a device assert trap whenever ``violated`` is
+ * true. Guards that static analysis cannot prove emit this so Host
+ * ``CommGroup.check_ctx`` can name the failed transport invariant.
+ */
+TVM_DLL const Op &ascend_ubmem_fail_status();
+
+/*!
  * \brief The Rank layer of the communication DSL (``T.put``, ``T.get`` ...
  * inside
  * ``with T.team_scope(...)``): one node per call, like ``T.copy``.

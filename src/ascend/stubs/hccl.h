@@ -10,7 +10,7 @@
  *
  * The struct layouts handed to libhccl (HcclCommConfig, HcclChannelDesc,
  * CommMem, ...) are taken from the toolkit headers of the same CANN the
- * library is loaded from. The build looks for ``hccl/hccl.h`` and defines
+ * library is loaded from. The build looks for ``hccl/hccl_channel.h`` and defines
  * TILELANG_HAS_HCCL when it finds it; without it the table is empty and
  * every call reports that tilelang was built without the HCCL headers.
  */
@@ -26,7 +26,7 @@
 // library at load time, so every user of these headers routes that one call to
 // the local bounded memset implemented in hccl.cc.
 #define memset_s tl_hccl_memset_s
-#include <hccl/hccl.h>
+#include <hccl/hccl_comm.h>
 #include <hccl/hccl_channel.h>
 #include <hccl/hccl_rank_graph.h>
 #undef memset_s

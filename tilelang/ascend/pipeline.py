@@ -148,6 +148,9 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     # orders it by its access_ptr regions; turn every op into one tl_commrw::
     # call (one CommRW template instantiation) in the post-schedule lowering.
     mod = ascend_transform.AscendLowerComm()(mod)
+    # UB_MEM direct uses MTE/scalar operations rather than CommRW WQEs; lower
+    # its registered ops only after the scheduler has consumed their regions.
+    mod = ascend_transform.AscendLowerUBMem()(mod)
     mod = tilelang.transform.VerifyReducerConsumed()(mod)
 
     mod = tilelang.transform.DecoupleTypeCast()(mod)

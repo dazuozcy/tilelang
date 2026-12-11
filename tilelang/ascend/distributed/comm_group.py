@@ -42,6 +42,26 @@ from . import _ffi_api
 
 __all__ = ["CommError", "CommGroup", "RegisteredBuffer"]
 
+_TRANSPORTS = {"commrw": "ub_ctp", "ubmem_direct": "ub_mem"}
+_UBMEM_CTX_MAGIC = 0x544C55424D454D31  # "TLUBMEM1"
+_INT64_MIN = -(1 << 63)
+# Reserved ctx word 6 codes published by tl_ubmem::fail_status; keep in sync
+# with tilelang/ascend/language/symm.py.
+_UBMEM_STATUS_NAMES = {
+    1: "wait timeout",
+    2: "invalid ctx header",
+    3: "peer outside the declared set",
+    4: "uninitialized peer window offset",
+    5: "region outside window bounds or misaligned",
+    6: "non-positive timeout budget",
+}
+
+
+def _channel_protocol(transport: str) -> str:
+    if transport not in _TRANSPORTS:
+        raise ValueError(f"transport must be one of {sorted(_TRANSPORTS)}, got {transport!r}")
+    return _TRANSPORTS[transport]
+
 
 class CommError(RuntimeError):
     """The control plane (communicator, registration, channels) failed."""
@@ -105,7 +125,9 @@ class CommGroup:
         self._registered: list[RegisteredBuffer] = []
         self._by_tag: dict[str, RegisteredBuffer] = {}
         self._by_ptr: dict[tuple[int, int], RegisteredBuffer] = {}
-        self._channels: dict[int, list[int]] = {}
+        # Channel/address results are protocol-specific and must never be
+        # reused across CommRW and UB_MEM direct transports.
+        self._channels: dict[tuple[int, str], list[int]] = {}
 
     # ------------------------------------------------------------------
     # Construction
@@ -173,12 +195,17 @@ class CommGroup:
         """Registered tags, in registration order."""
         return [reg.tag for reg in self._registered]
 
-    def ctx_numel(self, windows) -> int:
-        """Words of the ``ctx`` tensor for these window names."""
-        return self.ctx_layout(windows)["numel"]
+    def ctx_numel(self, windows, *, transport: str = "commrw") -> int:
+        """Words of the ``ctx`` tensor for these window names and transport."""
+        return self.ctx_layout(windows, transport=transport)["numel"]
 
-    def ctx_layout(self, windows) -> dict:
-        """The :func:`tilelang.ascend.language.ctx_layout` of :meth:`make_ctx`."""
+    def ctx_layout(self, windows, *, transport: str = "commrw") -> dict:
+        """Host/device ``ctx`` layout for one isolated transport ABI."""
+        _channel_protocol(transport)
+        if transport == "ubmem_direct":
+            from tilelang.ascend.language import symm
+
+            return symm.ctx_layout(max_peers=self._max_peers, windows=windows)
         return comm_sugar.ctx_layout(max_peers=self._max_peers, channels_per_peer=self._channels_per_peer, windows=windows)
 
     # ------------------------------------------------------------------
@@ -214,64 +241,164 @@ class CommGroup:
         self._by_ptr[key] = registered
         return registered
 
-    def empty(self, shape: Sequence[int], dtype, *, tag: str | None = None) -> RegisteredBuffer:
-        """Allocate an uninitialised registered NPU tensor of ``shape``/``dtype``."""
-        return self.register(self._alloc(shape, dtype, zero=False), tag=tag)
+    def empty(
+        self,
+        shape: Sequence[int],
+        dtype,
+        *,
+        tag: str | None = None,
+        huge_first: bool = True,
+    ) -> RegisteredBuffer:
+        """Allocate an uninitialised registered NPU tensor.
 
-    def zeros(self, shape: Sequence[int], dtype, *, tag: str | None = None) -> RegisteredBuffer:
+        Huge-first ACL allocation is the default because UB_MEM peer mappings
+        require suitable device memory. Pass ``huge_first=False`` to use the
+        ordinary PyTorch allocator instead.
+        """
+        return self.register(self._alloc(shape, dtype, zero=False, huge_first=huge_first), tag=tag)
+
+    def zeros(
+        self,
+        shape: Sequence[int],
+        dtype,
+        *,
+        tag: str | None = None,
+        huge_first: bool = True,
+    ) -> RegisteredBuffer:
         """Allocate a zero-filled registered NPU tensor of ``shape``/``dtype``."""
-        return self.register(self._alloc(shape, dtype, zero=True), tag=tag)
+        return self.register(self._alloc(shape, dtype, zero=True, huge_first=huge_first), tag=tag)
 
-    def _alloc(self, shape: Sequence[int], dtype, *, zero: bool) -> torch.Tensor:
+    def _alloc(self, shape: Sequence[int], dtype, *, zero: bool, huge_first: bool = True) -> torch.Tensor:
+        if huge_first:
+            dtype_name = str(dtype).removeprefix("torch.")
+            # The returned TVM tensor owns aclrtMalloc. DLPack transfers that
+            # ownership to PyTorch; no separate raw-pointer pool or free call is
+            # needed, and a failed registration releases the temporary tensor.
+            return torch.from_dlpack(_ffi_api.alloc_huge_first(tuple(shape), dtype_name, self.device.index, zero))
         tensor = torch.empty(tuple(shape), dtype=dtype, device=self.device)
         return tensor.zero_() if zero else tensor
 
     # ------------------------------------------------------------------
     # Channels and remote addresses
     # ------------------------------------------------------------------
-    def acquire_channels(self, peer: int) -> list[int]:
-        """The ``channels_per_peer`` AIV channel handles to ``peer`` (acquired on
-        use).
+    def acquire_channels(self, peer: int, *, transport: str = "commrw") -> list[int]:
+        """AIV channel handles to ``peer`` for one transport (acquired on use).
 
         The channels exchange the memories registered so far, so every rank
         must have registered its buffers before the first call. Channels
         cannot be released individually; they live until :meth:`close`.
         """
+        protocol = _channel_protocol(transport)
         if peer == self._rank or not 0 <= peer < self._world_size:
             raise ValueError(f"peer must be a rank other than {self._rank} in [0, {self._world_size})")
-        if peer not in self._channels:
-            self._channels[peer] = [int(h) for h in _ffi_api.acquire_channels(self._handle, peer, self._channels_per_peer, self.tags)]
-        return list(self._channels[peer])
+        key = (peer, protocol)
+        if key not in self._channels:
+            if transport == "commrw":
+                # Keep the original typed FFI arity for CommRW compatibility.
+                handles = _ffi_api.acquire_channels(self._handle, peer, self._channels_per_peer, self.tags)
+            else:
+                handles = _ffi_api.acquire_channels_with_protocol(self._handle, peer, self._channels_per_peer, self.tags, protocol)
+            self._channels[key] = [int(h) for h in handles]
+        return list(self._channels[key])
 
-    def remote_addr(self, peer: int, tag: str) -> int:
-        """Device address of ``peer``'s memory registered under ``tag``."""
-        return int(_ffi_api.remote_addrs(self._handle, self.acquire_channels(peer)[0], [tag])[0])
+    def remote_addr(self, peer: int, tag: str, *, transport: str = "commrw") -> int:
+        """Device address of ``peer``'s memory under this transport's protocol."""
+        channel = self.acquire_channels(peer, transport=transport)[0]
+        if transport == "commrw":
+            return int(_ffi_api.remote_addrs(self._handle, channel, [tag])[0])
+        address, _ = self._remote_mem(peer, self._by_tag[tag], channel)
+        return address
+
+    def _remote_mem(self, peer: int, registered: RegisteredBuffer, channel: int) -> tuple[int, int]:
+        address, size = [int(v) for v in _ffi_api.remote_mems(self._handle, channel, [registered.tag])]
+        if size != registered.nbytes:
+            raise CommError(
+                f"ubmem_direct peer={peer}, tag={registered.tag!r}: remote size {size} != local size {registered.nbytes}",
+                rank=self.rank,
+            )
+        return address, size
 
     # ------------------------------------------------------------------
     # ctx
     # ------------------------------------------------------------------
-    def make_ctx(self, windows: Mapping[str, RegisteredBuffer], *, device: str | torch.device | None = None) -> torch.Tensor:
-        """Build the int64 ``ctx`` tensor the kernels take as ``ctx``.
+    def make_ctx(
+        self,
+        windows: Mapping[str, RegisteredBuffer],
+        *,
+        transport: str = "commrw",
+        device: str | torch.device | None = None,
+    ) -> torch.Tensor:
+        """Build the transport-specific int64 ``ctx`` tensor.
 
-        Acquires the channels to every peer (collective: call it on all ranks
-        once every buffer is registered) and fills the layout of
-        :func:`tilelang.ascend.language.ctx_layout` for the same ``windows``:
-        the name of each symmetric window maps to this rank's registered copy,
-        whose tag is the key to the peers' copies.
-
-        The words ``[0, RESERVED)`` of ``ctx`` are left zero: they are reserved.
+        Acquisition is collective: call it on all ranks after registering the
+        same tags. ``commrw`` preserves the existing channel + remote-base ABI.
+        ``ubmem_direct`` contains only remote window bases; its channel handles
+        remain Host-side and are never submitted to the device data path.
         """
-        layout = self.ctx_layout(windows)
+        layout = self.ctx_layout(windows, transport=transport)
+        n_windows = len(windows)
+        if transport == "ubmem_direct":
+            words = np.full(layout["numel"], _INT64_MIN, dtype=np.int64)
+            words[:8] = [
+                _UBMEM_CTX_MAGIC,
+                1,
+                self.rank,
+                self.world_size,
+                n_windows,
+                self.max_peers,
+                0,
+                0,
+            ]
+            # Self is an explicit zero offset; invalid rows remain INT64_MIN.
+            words[layout["offset_base"] + self.rank * n_windows : layout["offset_base"] + (self.rank + 1) * n_windows] = 0
+            for peer in self.peers:
+                channel = self.acquire_channels(peer, transport=transport)[0]
+                for name, index in layout["windows"].items():
+                    registered = windows[name]
+                    remote, _ = self._remote_mem(peer, registered, channel)
+                    offset = (remote & ((1 << 64) - 1)) - registered.addr
+                    if offset == 0 or not _INT64_MIN < offset <= (1 << 63) - 1:
+                        raise CommError(
+                            f"ubmem_direct peer={peer}, window={name!r}: invalid signed peer offset {offset}",
+                            rank=self.rank,
+                        )
+                    words[layout["offset_base"] + peer * n_windows + index] = offset
+            return torch.from_numpy(words).to(self.device if device is None else device)
+
         words = np.zeros(layout["numel"], dtype=np.uint64)
         channel_base, remote_base = layout["channel_base"], layout["remote_base"]
-        per_peer = self._channels_per_peer
-        n_windows = len(windows)
         for peer in self.peers:
-            for index, handle in enumerate(self.acquire_channels(peer)):
-                words[channel_base + peer * per_peer + index] = np.uint64(handle)
+            channels = self.acquire_channels(peer, transport=transport)
+            for index, handle in enumerate(channels):
+                words[channel_base + peer * self._channels_per_peer + index] = np.uint64(handle)
             for name, index in layout["windows"].items():
-                words[remote_base + peer * n_windows + index] = np.uint64(self.remote_addr(peer, windows[name].tag))
+                remote = self.remote_addr(peer, windows[name].tag, transport=transport)
+                words[remote_base + peer * n_windows + index] = np.uint64(remote)
         return torch.from_numpy(words.view(np.int64)).to(self.device if device is None else device)
+
+    def check_ctx(self, ctx: torch.Tensor) -> None:
+        """Raise if a UB_MEM wait published a timeout/error status.
+
+        Call after the kernel launch/completion path; the generic launcher does
+        not know which tensor argument is a communication context.
+
+        The status word is sticky on device (a transfer only ever writes a
+        failure code), so this consumes it: the value is cleared before the
+        raise, otherwise the first timeout would fail every later call too.
+        """
+        if ctx.dtype != torch.int64 or ctx.numel() < 8:
+            raise ValueError("ubmem_direct ctx must be an int64 tensor with an 8-word header")
+        header = ctx.detach().cpu()
+        if int(header[0]) != _UBMEM_CTX_MAGIC or int(header[1]) != 1:
+            raise ValueError("ctx is not a ubmem_direct ABI-v1 context")
+        status = int(header[6])
+        if status != 0:
+            ctx[6] = 0
+            reason = _UBMEM_STATUS_NAMES.get(status, "unknown failure")
+            raise CommError(
+                f"ubmem_direct device communication failed with status {status} ({reason})",
+                rank=self.rank,
+            )
 
     # ------------------------------------------------------------------
     # Control plane

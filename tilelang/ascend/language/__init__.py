@@ -70,6 +70,8 @@ from .frame import Cube, CubeFrame, SimdVF, SimdVFFrame, SimtVF, SimtVFFrame, Ve
 from . import simd as simd  # noqa: F401 (exposed as T.simd.*)
 from . import vmi as vmi  # noqa: F401 (exposed as T.vmi.*)
 from . import comm as comm  # noqa: F401 (exposed as T.comm.*: the CommRW narrow waist)
+from . import symm as symm  # noqa: F401 (exposed as T.symm.*: UB_MEM direct transport)
+from .symm import peer  # noqa: F401
 
 # The Rank layer of the communication DSL: T.put / T.get / ... inside
 # `with T.team_scope(...)`, lowered onto T.comm.* by AscendExpandTeamOps.
@@ -136,6 +138,8 @@ _ASCEND_API_ALL = (
     "annotate_manual_multi_buffer",
     "annotate_unlimit_memory",
     "comm",
+    "symm",
+    "peer",
     "atomic_add",
     "atomic_cas",
     "ctx_layout",

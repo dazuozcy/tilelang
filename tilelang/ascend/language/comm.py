@@ -98,6 +98,32 @@ ELEM_TYPES = {
 # notification ends the spin instead of hanging the kernel.
 DEFAULT_TIMEOUT_CYCLES = 1 << 32
 
+# ``MEGA_WAIT_TIMEOUT=0`` means "do not bound the wait" on either transport. The
+# ubmem_direct wrappers require a finite budget, so zero resolves to a cycle
+# count no correct run can reach (~88 years at 1.65 GHz) instead of to the
+# device's "no bound" encoding, and both paths then behave identically.
+EFFECTIVE_UNBOUNDED_TIMEOUT_CYCLES = 1 << 62
+
+
+def resolve_wait_timeout(cycles) -> int:
+    """Normalize a requested wait budget for the commrw and ubmem_direct paths.
+
+    Zero, empty or ``None`` selects :data:`EFFECTIVE_UNBOUNDED_TIMEOUT_CYCLES`.
+    A negative value is rejected: it would fail the device-side budget check on
+    the first poll rather than wait.
+    """
+    # An explicit ``None``/empty test rather than ``cycles or 0``: inside a traced
+    # ``T.prim_func`` the eager builder folds a truthiness test to a boolean node, so
+    # ``x or 0`` would deliver ``True`` and every non-zero budget would collapse to 1.
+    if isinstance(cycles, str):
+        cycles = cycles.strip()
+        value = int(cycles) if cycles else 0
+    else:
+        value = 0 if cycles is None else int(cycles)
+    if value < 0:
+        raise ValueError(f"wait timeout must not be negative, got {value}")
+    return value if value else EFFECTIVE_UNBOUNDED_TIMEOUT_CYCLES
+
 
 # ---------------------------------------------------------------------------
 # Argument helpers

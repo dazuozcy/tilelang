@@ -584,6 +584,7 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   bool has_vector_subcores = false;
   bool has_nd2nz_post_copy = false;
   bool has_cooperative_groups = false;
+  bool has_ubmem_direct = false;
   int vector_count = 2;
   tirx::PostOrderVisit(f->body, [&](const ffi::ObjectRef &n) {
     if (const auto *block = n.as<SBlockNode>()) {
@@ -610,6 +611,8 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
           if (const std::string name = sym->value;
               name.rfind("tl_commrw::", 0) == 0) {
             has_commrw_ = true;
+          } else if (name.rfind("tl_ubmem::", 0) == 0) {
+            has_ubmem_direct = true;
           }
         }
       }
@@ -677,6 +680,11 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   // Conditionally include commrw.h when T.comm.* emitted tl_commrw:: calls
   if (has_commrw_) {
     preamble_stream_ << "#include <tl_templates/ascend/commrw.h>\n";
+  }
+
+  // T.symm.* was lowered to synchronous UB_MEM direct calls after scheduling.
+  if (has_ubmem_direct || f->HasNonzeroAttr("tl.ascend_ubmem")) {
+    preamble_stream_ << "#include <tl_templates/ascend/ubmem_direct.h>\n";
   }
 
   // Conditionally include philox_rng.h when tl.rng_init is used

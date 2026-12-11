@@ -482,6 +482,22 @@ TIR_DEFINE_TL_BUILTIN(ascend_comm_wait_flag)
     .set_attr<TCallEffectKind>("TCallEffectKind",
                                Integer(CallEffectKind::kOpaque));
 
+#define TVM_DEFINE_ASCEND_UBMEM_OP(OpName)                                     \
+  TIR_DEFINE_TL_BUILTIN(OpName).set_num_inputs(-1).set_attr<TCallEffectKind>(  \
+      "TCallEffectKind", Integer(CallEffectKind::kOpaque));
+TVM_DEFINE_ASCEND_UBMEM_OP(ascend_ubmem_put)
+TVM_DEFINE_ASCEND_UBMEM_OP(ascend_ubmem_get)
+TVM_DEFINE_ASCEND_UBMEM_OP(ascend_ubmem_load)
+TVM_DEFINE_ASCEND_UBMEM_OP(ascend_ubmem_load_local)
+TVM_DEFINE_ASCEND_UBMEM_OP(ascend_ubmem_store)
+TVM_DEFINE_ASCEND_UBMEM_OP(ascend_ubmem_store_local)
+TVM_DEFINE_ASCEND_UBMEM_OP(ascend_ubmem_wait_until)
+TVM_DEFINE_ASCEND_UBMEM_OP(ascend_ubmem_wait_until_local)
+TVM_DEFINE_ASCEND_UBMEM_OP(ascend_ubmem_test)
+TVM_DEFINE_ASCEND_UBMEM_OP(ascend_ubmem_test_local)
+TVM_DEFINE_ASCEND_UBMEM_OP(ascend_ubmem_fail_status)
+#undef TVM_DEFINE_ASCEND_UBMEM_OP
+
 // Rank layer of the communication DSL: one node per T.put / T.get ... call,
 // variable argument list (<wrapper arguments>, <regions>); the template tags
 // and the layout are annotations of the call (see builtin.h).

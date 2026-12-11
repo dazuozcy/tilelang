@@ -73,3 +73,25 @@ def test_vf_allocation_lifetime(vf, scope, outside):
     block = tirx.SBlock([], [], [], vf, tirx.BufferStore(temp, 1, [0]), alloc_buffers=[] if outside else [temp])
     before = kernel(seq(block, tirx.BufferStore(out, temp[0], [0])), buffers=[temp] if outside else [], params=[out])
     _check(before, None if outside else "accessed outside its allocation scope")
+
+
+def _ubmem_call():
+    return tirx.Evaluate(tirx.Call("void", tvm.ir.Op.get("tl.ascend_ubmem_put"), []))
+
+
+@pytest.mark.parametrize("vf", ["SIMD_VF", "SIMT_VF"])
+def test_ubmem_calls_are_rejected_inside_vf(vf):
+    before = kernel(tirx.SBlock([], [], [], vf, _ubmem_call()))
+    _check(before, "UB_MEM direct submission is scalar AIV work")
+
+
+@pytest.mark.parametrize("guard_sid", [False, True], ids=["dual-aiv", "sid-zero-guard"])
+def test_ubmem_calls_require_single_aiv(guard_sid):
+    sid = tirx.Var("sid", "int32")
+    thread = tirx.IterVar(tvm.ir.Range(0, 2), sid, tirx.IterVar.ThreadIndex, "cthread")
+    body = _ubmem_call()
+    if guard_sid:
+        body = tirx.IfThenElse(sid == 0, body, None)
+    body = tirx.AttrStmt(thread, "thread_extent", 2, body)
+    before = kernel(tirx.SBlock([], [], [], "VECTOR", body))
+    _check(before, "requires single-AIV execution in phase 1")

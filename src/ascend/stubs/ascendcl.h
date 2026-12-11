@@ -54,6 +54,10 @@ struct TILELANG_ASCENDCL_STUB_API AscendCLAPI {
   int32_t (*aclrtBinaryGetFunction_)(void *, const char *, void **);
   int32_t (*aclrtBinaryUnLoad_)(void *);
   int32_t (*aclrtGetDevice_)(int32_t *);
+  int32_t (*aclrtSetDevice_)(int32_t);
+  int32_t (*aclrtMalloc_)(void **, size_t, int32_t);
+  int32_t (*aclrtFree_)(void *);
+  int32_t (*aclrtMemset_)(void *, size_t, int32_t, size_t);
   int32_t (*aclrtLaunchKernelWithHostArgs_)(void *, uint32_t, void *, void *,
                                             void *, size_t, void *, size_t);
   // Optional: absent on CANN versions that predate the API.
@@ -94,6 +98,12 @@ TILELANG_ASCENDCL_STUB_API int32_t aclrtBinaryGetFunction(void *binHandle,
                                                           void **funcHandle);
 TILELANG_ASCENDCL_STUB_API int32_t aclrtBinaryUnLoad(void *binHandle);
 TILELANG_ASCENDCL_STUB_API int32_t aclrtGetDevice(int32_t *deviceId);
+TILELANG_ASCENDCL_STUB_API int32_t aclrtSetDevice(int32_t deviceId);
+TILELANG_ASCENDCL_STUB_API int32_t aclrtMalloc(void **devPtr, size_t size,
+                                               int32_t policy);
+TILELANG_ASCENDCL_STUB_API int32_t aclrtFree(void *devPtr);
+TILELANG_ASCENDCL_STUB_API int32_t aclrtMemset(void *devPtr, size_t maxCount,
+                                                int32_t value, size_t count);
 TILELANG_ASCENDCL_STUB_API int32_t aclrtLaunchKernelWithHostArgs(
     void *func, uint32_t numBlocks, void *stream, void *config, void *args,
     size_t argsSize, void *reserved, size_t reservedSize);

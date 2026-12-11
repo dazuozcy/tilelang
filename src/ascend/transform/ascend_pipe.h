@@ -75,6 +75,13 @@ inline bool IsAscendCommOp(const Op &op) {
   return name.rfind("tl.ascend_comm_", 0) == 0;
 }
 
+// UB_MEM direct operations likewise retain their access_ptr regions through
+// scheduling, but use MTE copies and scalar GM instructions instead of WQEs.
+inline bool IsAscendUBMemOp(const Op &op) {
+  const std::string name = op->name;
+  return name.rfind("tl.ascend_ubmem_", 0) == 0;
+}
+
 // CommRW calls that block the scalar stream until a remote event completes
 // (drain: local CQEs; wait_flag: a peer-written flag word).
 inline bool IsAscendBlockingCommOp(const Op &op) {
@@ -279,6 +286,12 @@ inline uint16_t GetAscendCallPipeMask(const Call &call) {
       op.same_as(ascend_blockscaled_gemm_l1())) {
     return PipeMask(ResourcePipe::kMTE1) | PipeMask(ResourcePipe::kCube);
   }
+  if (op.same_as(ascend_ubmem_get())) {
+    return PipeMask(ResourcePipe::kMTE2);
+  }
+  if (op.same_as(ascend_ubmem_put())) {
+    return PipeMask(ResourcePipe::kMTE3);
+  }
   if (op.same_as(ascend_copy_gm_to_ubuf()) ||
       op.same_as(ascend_copy_gm_to_cbuf()) || op.same_as(ascend_fill_l1())) {
     return PipeMask(ResourcePipe::kMTE2);
@@ -336,7 +349,8 @@ inline uint16_t GetAscendCallPipeMask(const Call &call) {
       op.same_as(ascend_set_atomic()) || op.same_as(ascend_set_atomic_none()) ||
       op.same_as(ascend_read_gm_bypass_dcache()) ||
       op.same_as(ascend_write_gm_bypass_dcache()) || IsAscendCommOp(op) ||
-      op.same_as(loop_break()) || op.same_as(device_assert()) ||
+      IsAscendUBMemOp(op) || op.same_as(loop_break()) ||
+      op.same_as(device_assert()) ||
       op.same_as(device_assert_with_msg())) {
     return PipeMask(ResourcePipe::kScalar);
   }

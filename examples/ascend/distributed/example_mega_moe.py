@@ -103,6 +103,7 @@ def main():
     parser.add_argument("--calls", type=int, default=5, help="sequential calls per token count")
     parser.add_argument("--stage", type=int, default=7, help="run only the first N kernel phases (bring-up aid)")
     parser.add_argument("--bench", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--low-latency", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iters", type=int, default=20)
     args = parser.parse_args()
@@ -219,6 +220,7 @@ def main():
                 shared_l1_weights=shared_l1, shared_l2_weights=shared_l2,
                 cumulative_local_expert_recv_stats=stats, activation_clamp=clamp,
                 rms_weight=rms_w, rms_eps=args.rms_eps,
+                low_latency=args.low_latency,
             )
 
         def run(num_tokens, seed):
@@ -232,6 +234,8 @@ def main():
             # Receive counts of this call (every rank sums the routing of all ranks).
             cnt = torch.bincount(topk_idx.flatten().clamp(0, args.num_experts - 1).cpu(), minlength=args.num_experts)
             torch.npu.synchronize()
+            if getattr(buf, "_ctx_transport", "commrw") == "ubmem_direct":
+                group.check_ctx(buf.ctx)
             cnt = cnt - int((topk_idx < 0).sum()) * torch.eye(1, args.num_experts, dtype=torch.int64)[0]
             all_cnt = torch.zeros((world, args.num_experts), dtype=torch.int64)
             dist.all_gather(list(all_cnt.unbind(0)), cnt)
@@ -319,6 +323,10 @@ def main():
                       f"slots<seq {int((slots < seq).sum())} of {slots.numel()}, e.g. {[(m // args.num_topk, m % args.num_topk) for m in missing]}", flush=True)
 
             if args.bench and num_tokens:
+                # The host reference can finish minutes apart on the two ranks.
+                # Do not let the faster rank spend its finite UB_MEM ready-wait
+                # budget before the slower rank has even entered warmup.
+                dist.barrier()
                 for _ in range(args.warmup):
                     run(num_tokens, 7)
                 torch.npu.synchronize()
@@ -357,6 +365,8 @@ def main():
                         flag_dump(f"#{n_dump}")
                         if n_dump >= 6:
                             raise SystemExit(f"rank {rank}: the last call did not finish within {watchdog * 6:.0f} s")
+                if getattr(buf, "_ctx_transport", "commrw") == "ubmem_direct":
+                    group.check_ctx(buf.ctx)
                 if prof is not None:
                     prof.__exit__(None, None, None)
                     mark(f"profile written for {args.tokens} tokens")

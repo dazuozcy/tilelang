@@ -56,12 +56,23 @@ void Destroy(int64_t comm) { HcclAPI::get(); }
 void RegisterMem(int64_t comm, String tag, int64_t addr, int64_t size) {
   HcclAPI::get();
 }
-Array<int64_t> AcquireChannels(int64_t comm, int64_t peer, int64_t num,
-                               Array<String> mem_tags) {
+Array<int64_t> AcquireChannelsWithProtocol(int64_t comm, int64_t peer,
+                                           int64_t num,
+                                           Array<String> mem_tags,
+                                           String protocol) {
   HcclAPI::get();
   return {};
 }
+
+Array<int64_t> AcquireChannels(int64_t comm, int64_t peer, int64_t num,
+                               Array<String> mem_tags) {
+  return AcquireChannelsWithProtocol(comm, peer, num, mem_tags, "ub_ctp");
+}
 Array<int64_t> RemoteAddrs(int64_t comm, int64_t channel, Array<String> tags) {
+  HcclAPI::get();
+  return {};
+}
+Array<int64_t> RemoteMems(int64_t comm, int64_t channel, Array<String> tags) {
   HcclAPI::get();
   return {};
 }
@@ -267,8 +278,22 @@ bool FindLink(HcclComm comm, uint32_t rank, uint32_t peer,
   return false;
 }
 
-Array<int64_t> AcquireChannels(int64_t comm, int64_t peer, int64_t num,
-                               Array<String> mem_tags) {
+CommProtocol ParseChannelProtocol(const String &name) {
+  if (name == "ub_ctp") {
+    return COMM_PROTOCOL_UB_CTP;
+  }
+  if (name == "ub_mem") {
+    return COMM_PROTOCOL_UB_MEM;
+  }
+  throw std::runtime_error(
+      "CommGroup.acquire_channels: protocol must be `ub_ctp` or `ub_mem`, got `" +
+      std::string(name) + "`");
+}
+
+Array<int64_t> AcquireChannelsWithProtocol(int64_t comm, int64_t peer,
+                                           int64_t num,
+                                           Array<String> mem_tags,
+                                           String protocol_name) {
   CommState *state = FromHandle(comm);
   if (num < 1 || peer < 0 || peer == state->rank || peer >= state->world) {
     throw std::runtime_error(
@@ -288,15 +313,16 @@ Array<int64_t> AcquireChannels(int64_t comm, int64_t peer, int64_t num,
     handles.push_back(handle);
   }
 
-  const CommProtocol protocol = COMM_PROTOCOL_UB_CTP;
+  const CommProtocol protocol = ParseChannelProtocol(protocol_name);
   EndpointDesc local{}, remote{};
   if (!FindLink(state->comm, state->rank, static_cast<uint32_t>(peer), protocol,
                 local, remote)) {
     // Typically the two cards are not in the same UB domain (only PCIe between
     // them).
     throw std::runtime_error(
-        "CommGroup.acquire_channels: no UB_CTP link from rank " +
-        std::to_string(state->rank) + " to peer " + std::to_string(peer));
+        "CommGroup.acquire_channels: no " + std::string(protocol_name) +
+        " link from rank " + std::to_string(state->rank) + " to peer " +
+        std::to_string(peer));
   }
 
   std::vector<HcclChannelDesc> descs(static_cast<size_t>(num));
@@ -330,10 +356,15 @@ Array<int64_t> AcquireChannels(int64_t comm, int64_t peer, int64_t num,
   return result;
 }
 
+Array<int64_t> AcquireChannels(int64_t comm, int64_t peer, int64_t num,
+                               Array<String> mem_tags) {
+  return AcquireChannelsWithProtocol(comm, peer, num, mem_tags, "ub_ctp");
+}
+
 // The (tag, address) list the peer exchanged on ``channel``. Index 0 is the
 // HCCL-reserved HcclBuffer; registered memory follows in the peer's
 // registration order, so look-ups go through the tag.
-Array<int64_t> RemoteAddrs(int64_t comm, int64_t channel, Array<String> tags) {
+Array<int64_t> RemoteMems(int64_t comm, int64_t channel, Array<String> tags) {
   CommState *state = FromHandle(comm);
   uint32_t mem_num = 0;
   CommMem *mems = nullptr;
@@ -344,20 +375,32 @@ Array<int64_t> RemoteAddrs(int64_t comm, int64_t channel, Array<String> tags) {
   Array<int64_t> result;
   for (const String &tag : tags) {
     int64_t addr = 0;
+    int64_t size = 0;
     for (uint32_t i = 0; i < mem_num; ++i) {
       if (remote_tags != nullptr && remote_tags[i] != nullptr &&
           tag == remote_tags[i]) {
         addr = static_cast<int64_t>(reinterpret_cast<uint64_t>(mems[i].addr));
+        size = static_cast<int64_t>(mems[i].size);
         break;
       }
     }
     if (addr == 0) {
       throw std::runtime_error(
-          "CommGroup.remote_addr: the peer did not exchange a memory tagged `" +
+          "CommGroup.remote_mems: the peer did not exchange a memory tagged `" +
           std::string(tag) + "` on channel " + std::to_string(channel) +
           " (register it on every rank before acquiring channels)");
     }
     result.push_back(addr);
+    result.push_back(size);
+  }
+  return result;
+}
+
+Array<int64_t> RemoteAddrs(int64_t comm, int64_t channel, Array<String> tags) {
+  Array<int64_t> mems = RemoteMems(comm, channel, tags);
+  Array<int64_t> result;
+  for (size_t i = 0; i < mems.size(); i += 2) {
+    result.push_back(mems[i]);
   }
   return result;
 }
@@ -379,7 +422,10 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("tl.ascend.comm.destroy", Destroy);
   refl::GlobalDef().def("tl.ascend.comm.register_mem", RegisterMem);
   refl::GlobalDef().def("tl.ascend.comm.acquire_channels", AcquireChannels);
+  refl::GlobalDef().def("tl.ascend.comm.acquire_channels_with_protocol",
+                        AcquireChannelsWithProtocol);
   refl::GlobalDef().def("tl.ascend.comm.remote_addrs", RemoteAddrs);
+  refl::GlobalDef().def("tl.ascend.comm.remote_mems", RemoteMems);
 }
 
 } // namespace ascend_comm
