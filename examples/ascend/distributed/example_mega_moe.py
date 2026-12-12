@@ -1,13 +1,13 @@
-"""MegaMoE (``fp8_fp4_mega_moe``) on two NPUs, checked against a torch reference.
+"""MegaMoE (``fp8_fp4_mega_moe``) on Ascend NPUs, checked against a torch reference.
 
 Every rank owns ``num_experts // world`` routed experts and runs one persistent
 kernel per call: dispatch (pull), Linear1, SwiGLU + fp8 quant, Linear2, combine
-(push) and the weighted reduction. Start it with torchrun on a pair of cards
-that have a direct link, for example::
+(push) and the weighted reduction. Start it with torchrun on directly connected cards, for example::
 
-    TL_COMM_CARDS=5,6 source ascend-commrw-activate.sh
+    TL_COMM_CARDS=0,1 source ascend-commrw-activate.sh
     torchrun --nproc_per_node=2 examples/ascend/distributed/example_mega_moe.py
-    torchrun --nproc_per_node=2 examples/ascend/distributed/example_mega_moe.py --tokens 0 64 4096
+    TL_COMM_CARDS=0,1,2,3 source ascend-commrw-activate.sh
+    torchrun --nproc_per_node=4 examples/ascend/distributed/example_mega_moe.py --tokens 64 1024 4096
 
 ``--no-bench`` skips the timing. ``--routing skew`` concentrates the routes on
 a few experts (they must still fit in the per-expert slot, see ``SymmBuffer``).
@@ -106,6 +106,8 @@ def main():
     parser.add_argument("--low-latency", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iters", type=int, default=20)
+    parser.add_argument("--transport", choices=("ubmem_direct", "commrw"), default="ubmem_direct",
+                        help="communication transport for the built-in kernel; commrw uses manual FP4 prefill")
     args = parser.parse_args()
 
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
@@ -119,12 +121,14 @@ def main():
     npu = torch.device("npu", torch.npu.current_device())
     clamp = torch.tensor(args.activation_clamp, dtype=torch.bfloat16).item()
 
-    # One AIV channel per kernel block to every peer.
+    # UB_MEM resolves peer windows with one channel. CommRW selects a
+    # separate channel for each persistent block on every peer.
+    channels = _num_blocks(tokens_cap) if args.transport == "commrw" or _mega_module != "mega_moe" else 1
     import time
     t0 = time.time()
     mark = lambda what: print(f"[rank {rank}] {time.time() - t0:7.1f}s {what}", flush=True)
     mark("before CommGroup init")
-    with CommGroup.from_process_group(channels_per_peer=_num_blocks(tokens_cap), max_peers=world) as group:
+    with CommGroup.from_process_group(channels_per_peer=channels, max_peers=world) as group:
         mark("CommGroup ready")
         buf = SymmBuffer(
             group,
@@ -134,6 +138,7 @@ def main():
             args.hidden,
             args.intermediate_hidden,
             num_shared_experts=args.shared_experts,
+            **({"transport": args.transport} if _mega_module == "mega_moe" else {}),
         )
         mark("SymmBuffer allocated (registered windows)")
         buf.stage = args.stage
@@ -159,7 +164,8 @@ def main():
             for i in range(4):
                 mark(f"stacked tensor {i}: {tuple(w[i].shape)} {w[i].dtype}")
         mark("raw FP4 experts generated")
-        l1, l2 = transform_weights_for_mega_moe((w[0], w[1]), (w[2], w[3]))
+        prepare_options = {"sym_buffer": buf} if _mega_module == "mega_moe" else {}
+        l1, l2 = transform_weights_for_mega_moe((w[0], w[1]), (w[2], w[3]), **prepare_options)
         mark(f"weights transformed (l1 {l1[0].dtype}: {'expanded in the kernel' if l1[0].dtype == torch.int8 else 'unpacked to FP8'})")
         wf = os.environ.get("MEGA_WFILL")  # debug aid: MEGA_WFILL=<byte> overwrites the routed weights (timing only)
         if wf:
@@ -182,7 +188,7 @@ def main():
             s1_sf = pair(2 * si, args.hidden // 32)
             s2 = (torch.randn((args.hidden, si), dtype=torch.bfloat16, generator=gen) * 0.05).to(torch.float8_e4m3fn)
             s2_sf = pair(args.hidden, si // 32)
-            shared_l1, shared_l2 = transform_weights_for_mega_moe((s1, s1_sf), (s2, s2_sf))
+            shared_l1, shared_l2 = transform_weights_for_mega_moe((s1, s1_sf), (s2, s2_sf), **prepare_options)
             shared_l1 = (shared_l1[0].to(npu), shared_l1[1].to(npu))
             shared_l2 = (shared_l2[0].to(npu), shared_l2[1].to(npu))
         rms_w = torch.randn((args.hidden,), dtype=out_dtype, generator=gen).to(npu) if args.rms_eps is not None else None
@@ -194,7 +200,7 @@ def main():
         if rank == 0:
             print(f"capacity={buf.capacity} rows for {e_local} experts, {buf._num_blocks} blocks", flush=True)
         # The first call acquires the AIV channels (a rendezvous with the peer) before it compiles:
-        # both ranks must have finished their weight setup by then, or the earlier one times out (HcclResult 9).
+        # all ranks must finish setting up weights before the first peer wait (HcclResult 9).
         dist.barrier()
 
         def make_inputs(num_tokens, seed):
@@ -323,7 +329,7 @@ def main():
                       f"slots<seq {int((slots < seq).sum())} of {slots.numel()}, e.g. {[(m // args.num_topk, m % args.num_topk) for m in missing]}", flush=True)
 
             if args.bench and num_tokens:
-                # The host reference can finish minutes apart on the two ranks.
+                # The host reference can finish minutes apart across ranks.
                 # Do not let the faster rank spend its finite UB_MEM ready-wait
                 # budget before the slower rank has even entered warmup.
                 dist.barrier()

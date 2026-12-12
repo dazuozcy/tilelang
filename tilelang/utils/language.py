@@ -454,11 +454,12 @@ def bits_product(shape: list[PrimExpr], dtype: str) -> PrimExpr:
     per-lane width, not the full element width.  Multiply by ``lanes`` so
     that the total bit count is correct.
     """
-    result = tirx.IntImm("int32", 1) if len(shape) == 0 else shape[0]
-    for i in range(1, len(shape)):
-        result = result * shape[i]
     dt = DataType(dtype)
-    return result * dt.bits * dt.lanes
+    # A valid byte-addressable buffer can exceed 2**31 bits.
+    result = tirx.IntImm("int64", dt.bits * dt.lanes)
+    for extent in shape:
+        result = result * extent
+    return result
 
 
 def prim_expr_equal(lhs, rhs) -> bool:

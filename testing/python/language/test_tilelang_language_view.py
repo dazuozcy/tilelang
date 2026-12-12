@@ -30,6 +30,12 @@ def view_test(N, M, dtype, new_dtype=None):
     return main
 
 
+def test_large_view_bit_count():
+    # The logical size exceeds int32 in bits, while every extent fits in int32.
+    program = view_test(4 * 16384 * 7168, 7168, T.int8)
+    assert isinstance(program, tvm.tirx.PrimFunc)
+
+
 def run_view(N, M, dtype, new_dtype=None):
     program = view_test(N, M, dtype, new_dtype)
     jit_kernel = tl.compile(program, out_idx=-1)

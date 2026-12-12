@@ -26,15 +26,17 @@ phases:
 5. Linear2, the same GEMM shape, epilogue bf16, into ``L2Y``.
 6. Combine: every row of ``L2Y`` belongs to one (source rank, token, slot); the
    block that owns the row stages it in UB, pushes it with ``T.symm.put`` to the
-   source rank's ``combine`` window and publishes its flag with a release store.
+   source rank's ``combine`` window. The manual pipeline releases one completion
+   flag per sending block after its writes drain.
    Rows of local experts stay in ``L2Y``.
 7. Reduce: for every local token, sum the ``topk`` combine rows (weighted by
    ``topk_weights``) in fp32, optionally add the shared experts and apply
    RMSNorm, and store ``y``.
 
-The communication data plane is UB_MEM direct (``T.symm``), not CommRW: bulk
-transfers are synchronous local-UB/remote-GM DMA, and flags use release stores
-and acquire waits. Every flag carries the per-launch sequence number (``seq``),
+The communication data plane uses UB_MEM direct (``T.symm``) for DMA between
+local UB and peer GM. The default routed FP4/BF16 prefill pipeline
+uses explicit DMA events and release/acquire flags. Set ``MEGA_MANUAL=0`` to
+select the automatic schedule. Every flag carries the per-launch sequence number (``seq``),
 so every rank must launch the same sequence of calls. Cross-block barriers
 inside the kernel use the same local flag protocol (block ``bx`` posts ``seq``
 and every block waits for all of them).
@@ -74,13 +76,13 @@ _TRACE_SLOTS = 64
 # FP4 weights expanded to FP8 inside the kernel (the default): the routed weights stay packed (half the
 # device memory and half the weight traffic) and the vector core of every block expands each tile on its
 # way from global memory to L1. ``MEGA_FP4=0`` unpacks them to FP8 on the host instead. The in-kernel
-# path does not support shared experts yet (the kernel needs more cross-core flags than the 16 available).
+# hand-scheduled path also accepts a single local FP8 shared expert.
 _KERNEL_FP4 = os.environ.get("MEGA_FP4", "1") != "0"
 # DeepGEMM-style role split for the routed FP4 path.
 _TWO_AIV = os.environ.get("MEGA_TWO_AIV", "1") != "0"
-# Opt-in fully manual prefill pipeline.  Unsupported configurations keep using
+# Fully manual FP4 prefill pipeline.  Unsupported configurations keep using
 # the validated automatic-schedule kernel below.
-_MANUAL = os.environ.get("MEGA_MANUAL", "0") != "0"
+_MANUAL = os.environ.get("MEGA_MANUAL", "1") != "0"
 # rows of a packed weight tile expanded per GM -> UB -> L1 step (at most the 256 rows of a tile)
 _W4_ROWS = int(os.environ.get("MEGA_W4_ROWS", "256"))
 # K groups (32 elements) of those rows per step. Hardware A/B at 5120/2304, 384 experts, 4096/4096, two AIV:
@@ -174,6 +176,8 @@ class SymmBuffer:
         mma_type: str = "fp8xfp4",
         activation: str = "swiglu",
         base: "SymmBuffer | None" = None,
+        *,
+        transport: str = "ubmem_direct",
     ):
         if mma_type != "fp8xfp4":
             raise AssertionError("Ascend MegaMoE currently supports only fp8xfp4")
@@ -201,9 +205,12 @@ class SymmBuffer:
         # Rows of one rank's experts at most: every route of every rank lands here,
         # plus the 256-row alignment gap of every local expert.
         self.capacity = num_max_tokens_per_rank * world * num_topk + 256 * self.num_local_experts
-        self.ctx = None  # UB_MEM direct context used by the automatic kernel
-        self._commrw_ctx = None  # legacy opt-in manual kernel only
-        self._ctx_transport = "ubmem_direct"
+        if transport not in ("commrw", "ubmem_direct"):
+            raise ValueError(f"unknown MegaMoE transport {transport!r}")
+        if transport == "commrw" and group.channels_per_peer < _num_blocks(num_max_tokens_per_rank):
+            raise ValueError("CommRW prefill requires one channel per persistent block on each peer")
+        self.ctx = None
+        self._ctx_transport = transport
         self._scratch = None
         self._kernel = None
 
@@ -217,21 +224,10 @@ class SymmBuffer:
         # flag words: ready[world], reads_done[world * blocks], barrier[NB * blocks], slot[tokens * topk]
         self._num_blocks = _num_blocks(tokens)
         self._token_rows = _token_window_rows(tokens, self._num_blocks, topk)
-        # UB_MEM resolves every peer window through one Host channel per peer, so the automatic
-        # kernel needs no per-block channel. Only the legacy manual pipeline's CommRW protocol
-        # reads one channel per block, and that is exactly when the buffer also carries its
-        # progress words.
-        self.manual_enabled = _manual_buffer_enabled(self)
-        if self.manual_enabled and group.channels_per_peer < self._num_blocks:
-            raise ValueError(
-                f"the CommGroup was created with channels_per_peer={group.channels_per_peer}, "
-                f"but the manual pipeline runs {self._num_blocks} blocks and needs one channel per block"
-            )
         self.channels_per_peer = group.channels_per_peer
-        self._flags_layout = _FlagLayout(
-            world, self._num_blocks, tokens, topk, progress=_manual_progress_words(self)
-        )
-        self._flags = group.zeros((self._flags_layout.numel,), torch.int64, tag="flags")
+        self._flags_layout = _FlagLayout(world, self._num_blocks, tokens, topk)
+        self._flags = group.zeros((self._flags_layout.manual_numel,), torch.int64, tag="flags")
+        self._auto_flags = self._flags.tensor[: self._flags_layout.numel]
         self._regs = {t.tag: t for t in group._registered}
         # Views of this rank's own inputs (what the caller fills).
         self.x = self.x.tensor[group.rank]
@@ -260,7 +256,6 @@ class SymmBuffer:
         """Drop this owner's references; the group keeps the registered memory."""
         self.group = None
         self.ctx = None
-        self._commrw_ctx = None
         self._kernel = None
         self._scratch = None
 
@@ -270,19 +265,10 @@ class SymmBuffer:
         return self._scratch
 
     def _get_ctx(self) -> torch.Tensor:
-        """Context of the kernel currently being built or launched.
-
-        The default automatic implementation is entirely UB_MEM direct. The
-        separately opt-in manual implementation remains on its validated
-        CommRW protocol and therefore owns an isolated context/address table.
-        """
+        """Build the address table for the selected communication transport."""
         windows = {name: self._regs[name] for name in WINDOWS}
-        if self._ctx_transport == "commrw":
-            if self._commrw_ctx is None:
-                self._commrw_ctx = self.group.make_ctx(windows, transport="commrw")
-            return self._commrw_ctx
         if self.ctx is None:
-            self.ctx = self.group.make_ctx(windows, transport="ubmem_direct")
+            self.ctx = self.group.make_ctx(windows, transport=self._ctx_transport)
         return self.ctx
 
 
@@ -341,18 +327,12 @@ class _FlagLayout:
         self.progress = self.slot + tokens * topk
         self.progress_words = progress
         self.numel = self.progress + progress
-
-
-def _manual_buffer_enabled(buf: SymmBuffer) -> bool:
-    """Whether this buffer may need the manual pipeline's extra progress words."""
-    return _MANUAL and _KERNEL_FP4 and _TWO_AIV and buf.num_shared_experts == 0
-
-
-def _manual_progress_words(buf: SymmBuffer) -> int:
-    if not _manual_buffer_enabled(buf):
-        return 0
-    mtiles = buf.capacity // _Config.block_m
-    return mtiles * (2 * buf.intermediate_hidden // BLOCK_N + buf.hidden // BLOCK_N)
+        # Private per-block dispatch and expert-wave epochs are independent of
+        # the automatic schedule's per-launch flags on the same buffer.
+        # Each sender owns one completion word per block. The local
+        # sender's bank is private scratch for the AIV0/AIV1 handoff.
+        self.push_done = self.numel + 3 * blocks
+        self.manual_numel = self.push_done + world * blocks
 
 
 def _use_manual_kernel(
@@ -365,18 +345,65 @@ def _use_manual_kernel(
     w4: bool,
     low_latency: bool,
 ) -> bool:
-    """The deliberately narrow first manual configuration; all others fall back."""
+    """Select the distributed FP4 prefill pipeline for its supported configuration."""
     return (
-        _manual_buffer_enabled(buf)
+        _MANUAL
+        and _KERNEL_FP4
+        and _TWO_AIV
         and w4
         and out_dtype == "bfloat16"
-        and not with_shared
+        and (not with_shared or buf.num_shared_experts == 1)
         and not with_rms
         and stage == 7
         and not low_latency
         and (_W4_ROWS, _W4_KG, _W4_DB, _W4_ESTAGES) == (256, 1, 8, 2)
         and _Config.mad_m == 128
     )
+
+
+def _select_manual_schedule(buf: SymmBuffer, num_tokens: int, with_shared: bool) -> str:
+    """Choose a pipeline from local expert work and the available tile grid."""
+    blocks = buf._num_blocks
+    experts = buf.num_local_experts
+    if not num_tokens:
+        return "stream"
+
+    # A full, aligned short window can share the compute grid with the
+    # local FP8 expert. This also applies when experts outnumber cores.
+    if (
+        with_shared
+        and blocks % 2 == 0
+        and 2 * experts >= blocks
+        and buf.hidden >= 2 * buf.intermediate_hidden
+        and num_tokens == buf.num_max_tokens_per_rank
+        and num_tokens <= _Config.block_m
+        and num_tokens % _routing_align_tokens(buf.num_topk) == 0
+    ):
+        input_tiles = 2 * buf.intermediate_hidden // _Config.block_n
+        output_tiles = buf.hidden // _Config.block_n
+        # Groups of seven can spread several experts over a narrow grid.
+        if num_tokens == _Config.block_m and (
+            input_tiles >= experts or (blocks % 7 == 0 and (buf._ctx_transport == "commrw" or output_tiles < experts))
+        ):
+            return "paired_wide"
+        if num_tokens == _Config.block_m // 4 and blocks % 7 == 0:
+            full_grid = input_tiles >= experts and output_tiles >= blocks
+            narrow_grid = input_tiles < experts and output_tiles < experts
+            if full_grid or narrow_grid:
+                return "paired_wide"
+        if experts < blocks:
+            return "paired_cores"
+
+    if experts < blocks:
+        return "stream"
+    # For uniform routing, each local expert receives this rank's route
+    # count divided by the number of local experts, in expectation.
+    routes = num_tokens * buf.num_topk
+    if routes <= 4 * experts:
+        return "split_weights"
+    if routes >= _Config.mad_m * experts and blocks % 4 == 0:
+        return "expert_quads"
+    return "paired_cores" if blocks % 2 == 0 else "stream"
 
 
 def _allocate_scratch(buf: SymmBuffer):
@@ -404,8 +431,8 @@ def _allocate_scratch(buf: SymmBuffer):
         "l2_x": torch.empty((cap, i), dtype=torch.float8_e4m3fn, device=npu),
         "l2_sf": torch.empty((i // 64, cap), dtype=torch.int16, device=npu),
         "l2_y": torch.empty((cap, h), dtype=torch.bfloat16, device=npu),
-        "topk_stage": torch.empty((blocks, rows, k), dtype=torch.int32, device=npu),
-        "topkw_stage": torch.empty((blocks, rows, k), dtype=torch.float32, device=npu),
+        "topk_stage": torch.empty((blocks, max(buf.world_size - 1, 1) * rows, k), dtype=torch.int32, device=npu),
+        "topkw_stage": torch.empty((blocks, max(buf.world_size - 1, 1) * rows, k), dtype=torch.float32, device=npu),
         "zero_h": zeros(h, dtype=torch.float32),
         "zero_row": zeros(h, dtype=torch.bfloat16),
         "topk_local": None,
@@ -528,10 +555,34 @@ def _interleave_weights(w: torch.Tensor, n: int) -> torch.Tensor:
     return out
 
 
+def _prepare_scale_layout(scale: torch.Tensor, buf: SymmBuffer | None) -> torch.Tensor:
+    # Each core covers one output column tile. Reorder scale pairs once for a
+    # full routed M block per local expert, so the Cube can read each chunk contiguously.
+    if not (
+        _MANUAL and _KERNEL_FP4 and buf is not None
+        and buf.num_shared_experts == 1 and buf._ctx_transport == "commrw"
+        and buf.hidden == BLOCK_N * buf._num_blocks
+        and buf.num_max_tokens_per_rank * buf.num_topk == _Config.block_m * buf.num_local_experts
+        and scale.shape[-2] % BLOCK_N == 0
+    ):
+        return scale
+    *leading, columns, pairs = scale.shape
+    return scale.reshape(*leading, columns // BLOCK_N, BLOCK_N, pairs).transpose(-1, -2).contiguous()
+
+
+def _plain_weight_scale(pair, plain_ndim):
+    weight, scale = pair
+    if scale.ndim != plain_ndim + 1:
+        return pair
+    return weight, scale.transpose(-1, -2).flatten(-3, -2).contiguous()
+
+
 def transform_weights_for_mega_moe(
     l1_weights: tuple[torch.Tensor, torch.Tensor],
     l2_weights: tuple[torch.Tensor, torch.Tensor],
     activation: str = "swiglu",
+    *,
+    sym_buffer: SymmBuffer | None = None,
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
     """Transform routed FP4 (int8 packed) or shared FP8 (weight, scale) pairs.
 
@@ -546,9 +597,10 @@ def transform_weights_for_mega_moe(
     gate and up rows are interleaved per 128 rows so that a 256-wide output
     tile of the kernel holds the gate and up columns side by side.
 
+    Passing the target buffer also prepares its preferred scale layout once per model.
     FP8 weights (weight, scale) pairs pass through with that interleaving.
-    By default the FP4 weights stay packed and the kernel expands the tiles (no shared
-    experts); ``MEGA_FP4=0`` unpacks them to FP8 here instead (twice the weight memory).
+    By default the kernel expands the packed routed FP4 tiles on device.
+    ``MEGA_FP4=0`` expands them here and doubles the routed weight storage.
     """
     if activation != "swiglu":
         raise AssertionError(f"Only `swiglu` activation is supported, got `{activation}`")
@@ -579,12 +631,12 @@ def transform_weights_for_mega_moe(
         l2_w = _pack_fp4_tiles(l2_w, l2_w.size(-2))
         l1_sf = _add_scale_exponent(_interleave_weights(l1_sf, n1), _FP4_EXP_BIAS)
         l2_sf = _add_scale_exponent(l2_sf, _FP4_EXP_BIAS)
-        return (l1_w, l1_sf), (l2_w, l2_sf)
-    if l1_w.dtype == torch.int8:
-        l1_w, l2_w = _unpack_fp4(l1_w), _unpack_fp4(l2_w)
-    l1_w = _interleave_weights(l1_w, n1)
-    l1_sf = _interleave_weights(l1_sf, n1)
-    return (l1_w, l1_sf), (l2_w, l2_sf)
+    else:
+        if l1_w.dtype == torch.int8:
+            l1_w, l2_w = _unpack_fp4(l1_w), _unpack_fp4(l2_w)
+        l1_w = _interleave_weights(l1_w, n1)
+        l1_sf = _interleave_weights(l1_sf, n1)
+    return (l1_w, _prepare_scale_layout(l1_sf, sym_buffer)), (l2_w, _prepare_scale_layout(l2_sf, sym_buffer))
 
 
 # ----------------------------------------------------------------------------
@@ -946,8 +998,8 @@ def build_kernel(
         Stats: T.Tensor((e,), "int32"),
         Meta: T.Tensor((cap, 4), "int32"),
         RowOf: T.Tensor((t, k), "int32"),
-        TopkStage: T.Tensor((blocks, rows, k), "int32"),
-        TopkwStage: T.Tensor((blocks, rows, k), "float32"),
+        TopkStage: T.Tensor((blocks, max(world - 1, 1) * rows, k), "int32"),
+        TopkwStage: T.Tensor((blocks, max(world - 1, 1) * rows, k), "float32"),
         ZeroH: T.Tensor((h,), "float32"),
         ZeroRow: T.Tensor((h,), "bfloat16"),  # the slot piece of an ignored route
         ShX: T.Tensor((t, si), "float8_e4m3fn") if shared else None,
@@ -1019,6 +1071,7 @@ def build_kernel(
                         )
                     for p in peers:
                         wait(Flags, Trace, tr_ub, bx, nwait(), fl.ready + p, seq, None)
+                        stage_row = ((p + world - rank - 1) % world) * rows
                         # Read 16-token pieces through UB. A piece may include stale rows past
                         # num_tokens, but never past the registered capacity; only valid_topk rows
                         # reach TopkStage. ``bulk_routing`` proves both the piece start and length
@@ -1031,24 +1084,25 @@ def build_kernel(
                                 remote0 = (p * t + src0) * k
                                 T.symm.get(topk_ub_remote, T.peer("topk", p)[remote0 : remote0 + 16 * k])
                                 T.symm.get(topkw_ub_remote, T.peer("topkw", p)[remote0 : remote0 + 16 * k])
-                                T.copy(topk_ub[0:valid_topk, :], TopkStage[bx, tt0 * 16 : tt0 * 16 + valid_topk, :])
-                                T.copy(topkw_ub[0:valid_topk, :], TopkwStage[bx, tt0 * 16 : tt0 * 16 + valid_topk, :])
+                                T.copy(topk_ub[0:valid_topk, :], TopkStage[bx, stage_row + tt0 * 16 : stage_row + tt0 * 16 + valid_topk, :])
+                                T.copy(topkw_ub[0:valid_topk, :], TopkwStage[bx, stage_row + tt0 * 16 : stage_row + tt0 * 16 + valid_topk, :])
                             else:
                                 for tt in T.serial(valid_topk):
                                     src = t_begin + tt0 * 16 + tt
                                     dst = tt0 * 16 + tt
                                     for s in range(k):
                                         remote = (p * t + src) * k + s
-                                        TopkStage[bx, dst, s] = T.symm.load(T.peer("topk", p)[remote])
-                                        TopkwStage[bx, dst, s] = T.symm.load(T.peer("topkw", p)[remote])
+                                        TopkStage[bx, stage_row + dst, s] = T.symm.load(T.peer("topk", p)[remote])
+                                        TopkwStage[bx, stage_row + dst, s] = T.symm.load(T.peer("topkw", p)[remote])
                 if aiv1_guard:
                     # ---- phase 2: counts per local expert (pass 1) -----------------------
                     for ee in T.serial(e):
                         cnt_ub[ee] = 0
                     for p in range(world):
+                        stage_row = ((p + world - rank - 1) % world) * rows
                         for tt in T.serial(my_tokens):  # only the caller's tokens, not the stale tail of the capacity
                             for s in [*range(k)]:
-                                expert = TopkStage[bx, tt, s] if p != rank else TopkIdx[rank, t_begin + tt, s]
+                                expert = TopkStage[bx, stage_row + tt, s] if p != rank else TopkIdx[rank, t_begin + tt, s]
                                 if expert >= e0 and expert < e0 + e:
                                     cnt_ub[expert - e0] += 1
                     for ee in T.serial(e):
@@ -1090,13 +1144,14 @@ def build_kernel(
                     # dcache-bypass GM load plus a guard -- on every one of the ~9k pulled rows.
                     pulled = T.alloc_var("int32", init=0)
                     for p in [*range(world)]:
+                        stage_row = ((p + world - rank - 1) % world) * rows
                         for tt in T.serial(my_tokens):  # only the caller's tokens, not the stale tail of the capacity
                             # One token's row is identical for all its slots, so the window pull happens once
                             # per (source rank, token): a token routed to several local experts would otherwise
                             # repeat a 5 KiB remote transfer (and its MTE2 leg) per slot.
                             pulled = 0
                             for s in [*range(k)]:
-                                expert = TopkStage[bx, tt, s] if p != rank else TopkIdx[rank, t_begin + tt, s]
+                                expert = TopkStage[bx, stage_row + tt, s] if p != rank else TopkIdx[rank, t_begin + tt, s]
                                 if expert >= e0 and expert < e0 + e:
                                     row = cur_ub[expert - e0]
                                     cur_ub[expert - e0] = row + 1
@@ -1632,9 +1687,9 @@ def fp8_fp4_mega_moe(
         si = buf.num_shared_experts * buf.intermediate_hidden
         shared_ok = (
             s1_w.shape == (2 * si, hidden)
-            and s1_sf.shape == (2 * si, hidden // 64)
+            and s1_sf.shape in ((2 * si, hidden // 64), (2 * si // BLOCK_N, hidden // 64, BLOCK_N))
             and s2_w.shape == (hidden, si)
-            and s2_sf.shape == (hidden, si // 64)
+            and s2_sf.shape in ((hidden, si // 64), (hidden // BLOCK_N, si // 64, BLOCK_N))
         )
         if not shared_ok:
             raise RuntimeError("shared_l1_weights / shared_l2_weights must be the output of transform_weights_for_mega_moe")
@@ -1662,9 +1717,21 @@ def fp8_fp4_mega_moe(
         w4=w4,
         low_latency=bool(low_latency),
     )
-    # Keep the experimental manual kernel's old ABI isolated. All automatic
-    # kernels, including every manual-fallback configuration, use UB_MEM direct.
-    buf._ctx_transport = "commrw" if manual else "ubmem_direct"
+    if buf._ctx_transport == "commrw" and not manual:
+        raise ValueError("CommRW requires the manual FP4 prefill schedule")
+    routed_blocked = l1_weights[1].ndim == 4 and l2_weights[1].ndim == 4
+    shared_blocked = not with_shared or (shared_l1_weights[1].ndim == 3 and shared_l2_weights[1].ndim == 3)
+    blocked_scales = manual and routed_blocked and shared_blocked
+    if not blocked_scales and (
+        l1_weights[1].ndim == 4 or l2_weights[1].ndim == 4
+        or (with_shared and (shared_l1_weights[1].ndim == 3 or shared_l2_weights[1].ndim == 3))
+    ):
+        l1_weights = _plain_weight_scale(l1_weights, 3)
+        l2_weights = _plain_weight_scale(l2_weights, 3)
+        if with_shared:
+            shared_l1_weights = _plain_weight_scale(shared_l1_weights, 2)
+            shared_l2_weights = _plain_weight_scale(shared_l2_weights, 2)
+    schedule = _select_manual_schedule(buf, num_tokens, with_shared) if manual else "stream"
     key = (
         str(y.dtype),
         with_rms,
@@ -1679,6 +1746,8 @@ def fp8_fp4_mega_moe(
         _GROUP_FENCE,
         _Config.mad_m,
         manual,
+        schedule,
+        blocked_scales,
     )
     if buf._kernel is None:
         buf._kernel = {}
@@ -1691,6 +1760,10 @@ def fp8_fp4_mega_moe(
             from mega_moe_manual_kernel import build_kernel as builder
 
             pass_configs = {"tl.enable_auto_schedule": False}
+            if buf._ctx_transport == "commrw" or with_shared:
+                # CommRW retains its UB workspace until the final drain. In the four-core
+                # expert schedule the AIV1 dispatch lists also remain live across epilogues.
+                pass_configs["tl.disable_shared_memory_reuse"] = True
         buf._kernel[key] = tilelang.compile(
             builder(
                 buf,
@@ -1700,6 +1773,8 @@ def fp8_fp4_mega_moe(
                 trace=_TRACE,
                 w4=w4,
                 stage=stage,
+                **({"schedule": schedule} if manual else {}),
+                **({"blocked_scales": True} if blocked_scales else {}),
             ),
             out_idx=None,
             target="ascend",
@@ -1720,7 +1795,7 @@ def fp8_fp4_mega_moe(
         windows["topk"],
         windows["topkw"],
         windows["combine"],
-        windows["flags"],
+        windows["flags"] if manual else buf._auto_flags,
         buf._get_ctx(),
         l1_weights[0],
         l1_weights[1],

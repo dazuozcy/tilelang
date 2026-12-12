@@ -234,12 +234,12 @@ class _VFCheckVisitor(PyStmtExprVisitor):
                 "UB_MEM direct submission is scalar AIV work; move it outside the VF block."
             )
         if self.vector_blocks:
-            _, multi_aiv, _, _ = self.vector_blocks[-1]
-            if multi_aiv:
+            _, multi_aiv, _, guarded = self.vector_blocks[-1]
+            if multi_aiv and not guarded:
                 raise ValueError(
                     "[TileLang Semantic Check] "
                     f"T.symm call '{call.op.name}' requires single-AIV execution in phase 1. "
-                    "Use T.Vector(vector=1); aggregate multi-AIV release is not yet supported."
+                    "Use T.Vector(vector=1) or guard the submission with a constant sid equality."
                 )
 
     def visit_buffer_store_(self, op: BufferStore) -> None:
