@@ -126,10 +126,11 @@ def build_kernel(
     cache_order = world * rows <= mm * bn // 8
     sf_pitch = (h64 + 15) // 16 * 16  # 32-byte aligned DMA slots
     defer_shared_linear2 = with_shared and schedule == "paired_wide"
-    dense_grid = schedule in ("expert_quads", "paired_wide")
-    split_columns = with_shared and dense_grid and h >= 2 * i
     pairs = bk // 64
     metadata_flag = fl.barrier + 4 * blocks
+    # Pack the source rank and its token/slot index into one signed GM word.
+    row_bits = max(1, (t * k - 1).bit_length())
+    row_mask = (1 << row_bits) - 1
     route_pitch = ((rows + 15) // 16) * 16 * k
     # AIV1 can keep routing IDs in the epilogue workspace until dispatch completes.
     # For larger windows, read the routing ID from its registered window on demand.
@@ -139,28 +140,69 @@ def build_kernel(
     # Each peer receives one completion word per sending block.
     # Each sender owns a disjoint completion bank on the destination rank.
     push_done = fl.push_done
-    activation_cache = "NORMAL_LV" if dense_grid else None
     split_weights = schedule == "split_weights"
-    grouped_cores = schedule in ("paired_cores", "expert_quads", "paired_wide")
     short_grid = defer_shared_linear2 and t == bm // 4 and 2 * i // bn >= e and h // bn >= blocks and blocks % 7 == 0
     short_columns = (
         defer_shared_linear2 and (t == bm // 4 or (not commrw and t == bm))
         and 2 * i // bn < e and h // bn < e and blocks % 7 == 0
     )
-    # On the short grid AIV1 can use the entire FP8 workspace for the
-    # two Fixpipe slabs. Pack its live dispatch data below the quantized
-    # output in the three FP4 slots. AIV0 has separate, private storage.
-    pull_stages = 3
-    push_stages = 3
-    dispatch_limit = (3 * bn * bk // 2 - mm * bn // 2) // 4
-    dispatch_words = max(pull_stages * h // 4, push_stages * h // 2, (blocks - 1) * e + padded_experts)
+    # AIV1 keeps the two Fixpipe slabs in its FP8 workspace. In the
+    # packed workspace the routing table and wave lists stay live while
+    # the histogram, pull, quantization and push reuse the same prefix.
+    packed_words = 3 * bn * bk // 8
+    # Short shared launches keep the dedicated output slab above the lists.
+    dispatch_limit = packed_words - (mm * bn // 8 if defer_shared_linear2 else 0)
+    map_words = world * (route_pitch + rows)
+    available_bytes = max(0, dispatch_limit - map_words) * 4
+    input_stages = min(3, available_bytes // h)
+    output_stages = min(3, available_bytes // (2 * h))
+    dispatch_words = max(
+        input_stages * h // 4, output_stages * h // 2,
+        (blocks - 1) * e + padded_experts, mm * bn // 8,
+    )
+    # UB_MEM stages remote rows in UB. Only switch large shared grids
+    # when all three push slots fit alongside the cached routing lists.
+    direct_prefill = commrw or (h // bn >= blocks and output_stages == 3)
+    direct_grid = (
+        defer_shared_linear2
+        or (with_shared and schedule == "expert_quads" and direct_prefill)
+        or (not with_shared and schedule == "stream" and blocks // 7 <= e < blocks)
+    )
     direct_epilogue = (
-        defer_shared_linear2 and split_columns and bulk_routing and not trace
+        direct_grid and h >= 2 * i and bulk_routing and not trace
         and blocks % 7 == 0 and h % 512 == 0 and h <= blocks * bn
         and (bm, mm, mk, _EP_ROWS, _SILU_ROWS) == (256, 128, 128, 128, 32)
         and cache_order and cache_routes and e <= mm and e % 8 == 0
-        and dispatch_words + world * (route_pitch + rows) <= dispatch_limit
+        and output_stages >= 1 and dispatch_words + map_words <= dispatch_limit
     )
+    pull_stages = input_stages if direct_epilogue else 3
+    push_stages = output_stages if direct_epilogue else 3
+    dense_grid = direct_epilogue or schedule in ("expert_quads", "paired_wide")
+    grouped_cores = dense_grid or schedule == "paired_cores"
+    split_columns = direct_epilogue or (with_shared and dense_grid and h >= 2 * i)
+    activation_cache = "NORMAL_LV" if dense_grid else None
+    # When the mean load is close to one tile, a second tile often has
+    # only a few rows. Share those rows across both tiles.
+    balance_rows = commrw and direct_epilogue and with_shared and schedule == "expert_quads" and t * k <= bm * e
+    # On a full-width prefill grid, adjacent row tiles of one expert can
+    # reuse the same packed weights in L2. Replay the order on all three roles.
+    full_prefill = (
+        with_shared and schedule == "expert_quads" and blocks == 28
+        and h == blocks * bn and t * k >= 4 * bm * e
+    )
+    # Keep the GM epilogue when the routing lists leave less than three
+    # remote push slots. Its four-core groups can still reuse columns.
+    ubmem_prefill = (
+        full_prefill and not commrw and not direct_epilogue and not trace
+        and bulk_routing and cache_order and cache_routes and h >= 2 * i
+        and map_words <= bn * bk // 2 and 16 % row_align == 0
+    )
+    column_first = (full_prefill and commrw and direct_epilogue) or ubmem_prefill
+    # Before AIV0 starts expanding routed weights its FP8 workspace
+    # can hold both 128-row shared Fixpipe slabs.
+    shared_slabs = column_first and direct_epilogue
+    wait_before_expand = schedule == "stream" and not direct_epilogue
+
     # Each 32 KiB L0A slot can hold 128x256 or 256x128. With a full
     # shared tile, select the routed MAD depth from each expert's actual M.
     wide_rows = split_columns and (t > mm if direct_epilogue else (defer_shared_linear2 or t * k > bm * e))
@@ -176,7 +218,11 @@ def build_kernel(
     )
     group_width = 7 if share_experts else 4 if schedule == "expert_quads" else 2 if grouped_cores else blocks
     experts_per_group = 3 if share_experts else 1
-    if direct_epilogue:
+    if column_first and direct_epilogue:
+        # Four seven-core groups can advance independently. Keep the wave
+        # at eight experts so a slow group delays fewer Linear2 consumers.
+        experts_per_group = min(2, max(1, e // (2 * (blocks // group_width))))
+    elif direct_epilogue:
         # Minimise the peak number of K steps while keeping at least two waves.
         # For a tie, prefer fewer waves and fewer inter-group messages.
         def work_per_wave(chunk):
@@ -208,7 +254,7 @@ def build_kernel(
     short_shared_routes = (short_grid or short_columns) and not commrw and wave_dispatch and cache_routes
     # Each block reads only its assigned routing rows. One aligned
     # transfer also covers the last partial window without per-index loads.
-    aligned_window = direct_epilogue
+    aligned_window = direct_epilogue or ubmem_prefill
     copy_route_window = bulk_routing and (
         (aligned_window and 16 % row_align == 0) or (cache_dispatch_rows and commrw) or short_shared_routes
     )
@@ -221,9 +267,9 @@ def build_kernel(
     order_offset = (dispatch_limit if direct_epilogue else bn * bk // 2) - world * rows if cooperative_ep else 0
     ep_ready = fl.reads + rank * blocks
     ep_done = push_done + rank * blocks
+    compact_metadata = direct_epilogue and t > bm and (world << row_bits) <= (1 << 31)
     packed_stages = 3 if direct_epilogue else 2
     nz_stages = 2
-    quant_offset = dispatch_limit * 4 // (bn // 2) if direct_epilogue else 0
 
     # One additional local BF16 row participates in the shared-expert reduction.
     reduce_slots = k + int(with_shared)
@@ -238,11 +284,9 @@ def build_kernel(
         defer_shared_linear2 and t == bm
         and h // bn >= blocks and 2 * i // bn >= e
     )
-    shared_tile_m = min(t, mad_rows) if direct_epilogue or short_shared_routes or full_shared_tile else mm if shared_first and t > bm else 32
+    shared_tile_m = min(t, mad_rows) if direct_epilogue or ubmem_prefill or short_shared_routes or full_shared_tile else mm if shared_first and t > bm else 32
     shared_barrier = fl.barrier + blocks
-    # In the direct path, AIV0 publishes the shared activation at the
-    # same barrier where AIV1 finishes the route counts. Run shared L2
-    # during the route scan and dispatch, before the first routed L1.
+    # On direct grids AIV0 runs the shared second layer during dispatch.
     defer_shared = defer_shared_linear2 and not direct_epilogue
     grouped_shared = with_shared and shared_first and (not wide_rows or defer_shared_linear2) and grouped_cores
     ch = 512
@@ -252,6 +296,14 @@ def build_kernel(
         ch = h
     if h % ch:
         ch = h
+
+    # Each AIV reduces a contiguous token interval. Allow up to one
+    # alignment quantum of leading padding when rounding its start down.
+    rows_per_aiv = (t + 2 * blocks - 1) // (2 * blocks)
+    reduce_rows = min(t, (rows_per_aiv + 2 * row_align - 2) // row_align * row_align)
+    reduce_words = reduce_rows * k
+    output_end = (ch + 15) // 16 * 8  # aligned BF16 output size in int32 words
+    cache_reduce = direct_epilogue and t > bm and output_end + 3 * reduce_words <= packed_stages * bn * bk // 8
 
     # The automatic kernel's per-route flags are unused in this schedule.
     # Small CommRW launches can coalesce four remote completions into one.
@@ -263,7 +315,7 @@ def build_kernel(
     # all complete while AIV1 pushes the last two waves. Reserve one flag
     # per sender and core, disjoint from the input and final push epochs.
     early_reduce = (
-        commrw and with_shared and schedule == "expert_quads" and wave_dispatch
+        not direct_epilogue and commrw and with_shared and schedule == "expert_quads" and wave_dispatch
         and shared_first and not trace and nwaves >= 4 and h // bn < blocks
         and t * k > bm * e and t * k >= world * blocks
     )
@@ -366,7 +418,7 @@ def build_kernel(
                         T.simd.vsts(dst[dst_base + 2 * off], value, mask_b8, dist="NORM_B8")
 
     @T.macro
-    def expand_weight(W, g, n_idx, k_block_idx, l1b, ub_fp4, ub_fp8, w4_free, weight_reused):
+    def expand_weight(W, g, n_idx, k_block_idx, l1b, ub_fp4, ub_fp8, w4_free, weight_reused, last_use):
         """Expand one packed tile into contiguous NZ bytes, then publish its L1 slot."""
         if direct_epilogue:
             step = k_block_idx
@@ -379,6 +431,10 @@ def build_kernel(
         T.ascend_wait_flag("V_MTE2", slot)
         if dense_grid and not weight_reused:
             T.copy(W[g, n_idx // bn, k_block_idx, :], ub_fp4[slot, :], l2_cache_ctrl="NOTALLOC_KEEP")
+        elif column_first and last_use:
+            # Match DeepGEMM's eviction hint on the final M tile of this
+            # column. Single-tile experts already bypass allocation above.
+            T.copy(W[g, n_idx // bn, k_block_idx, :], ub_fp4[slot, :], l2_cache_ctrl="NORMAL_FV")
         else:
             T.copy(W[g, n_idx // bn, k_block_idx, :], ub_fp4[slot, :], l2_cache_ctrl=activation_cache)
         T.ascend_set_flag("MTE2_V", slot)
@@ -388,7 +444,7 @@ def build_kernel(
         T.ascend_set_flag("V_MTE2", slot)
         T.ascend_set_flag("V_MTE3", outslot)
         T.ascend_wait_flag("V_MTE3", outslot)
-        if schedule != "stream":
+        if not wait_before_expand:
             T.ascend_cross_core_wait_flag(4, "PIPE_MTE3", w4_free)
         T.copy(ub_fp8[outslot, :, :], l1b[k_block_idx % weight_stages, :, :])
         T.ascend_set_flag("MTE3_V", outslot)
@@ -517,7 +573,7 @@ def build_kernel(
         mad_block = compute_k_block
 
     @T.macro
-    def quantize_fp8(values, output, scales, rows_arg, row0=0):
+    def quantize_fp8(values, output, scales, rows_arg, row0=0, quant_offset=0):
         """Unchanged BF16 -> FP8 UE8M0 quantization (two pairs per 64 cols)."""
         with T.SimdVF():
             T.simd.mem_bar("VST_VLD")
@@ -566,19 +622,27 @@ def build_kernel(
     @T.macro
     def swiglu_quant(L2Y, ep_ub, silu_ub, out_ub, sf_ub, L2X, L2ASF, m_idx, n_idx, actual_m, valid_m, clamp_value, shared_phase=False):
         """Quantize BF16 Fixpipe output and publish the Linear2 input tile."""
-        via_peer = direct_epilogue and not shared_phase
+        staged_ep = direct_epilogue and (not shared_phase or shared_slabs)
+        # Keep shared quantization above the single-slab BF16 window.
+        # Routed SwiGLU runs on AIV1 between DMA phases.
+        if direct_epilogue and defer_shared_linear2:
+            quant_offset = dispatch_limit * 4 // (bn // 2)
+        elif direct_epilogue and shared_phase:
+            quant_offset = 4 * _EP_ROWS
+        else:
+            quant_offset = 0
         j = n_idx // bn
         for m_tile in T.Unroll(bm // mm, explicit=True):
             m_mad = m_tile * mm
             if m_mad < actual_m:
                 eff_m = T.min(actual_m - m_mad, mm)
-                if via_peer:
+                if staged_ep:
                     T.ascend_wait_flag("MTE3_V", 4)
                 for eh in range(mm // _EP_ROWS):
                     eh_rows = T.min(T.max(eff_m - eh * _EP_ROWS, 0), _EP_ROWS)
                     if eh_rows > 0:
-                        ep_offset = m_tile * mm if via_peer else 0
-                        event = _EV_EP + m_tile * 2 if via_peer else _EV_EP
+                        ep_offset = m_tile * mm if staged_ep else 0
+                        event = _EV_EP + m_tile * 2 if staged_ep else _EV_EP
                         # One ready/release epoch per physical ep_ub slab.  The
                         # release also orders this AIV's silu/out/sf staging.
                         if cooperative_ep and not shared_phase and not direct_epilogue:
@@ -607,10 +671,10 @@ def build_kernel(
                                         up = T.simd.vmin(T.simd.vmax(up, cvec_lo), cvec_hi)
                                         silu = T.simd.vdiv(gate, T.simd.vadd(T.simd.vexp(T.simd.vneg(gate)), one))
                                         T.simd.vsts(silu_ub[r, half * 64], T.simd.vcvt(T.simd.vmul(silu, up), "bfloat16"), dist="PK_B32")
-                            quantize_fp8(silu_ub, out_ub, sf_ub, rh_rows, row0=rh0)
-                        if via_peer or not cooperative_ep or shared_phase:
+                            quantize_fp8(silu_ub, out_ub, sf_ub, rh_rows, row0=rh0, quant_offset=quant_offset)
+                        if staged_ep or not cooperative_ep or shared_phase:
                             T.ascend_cross_core_set_flag(4, "PIPE_V", event)
-                if via_peer:
+                if staged_ep:
                     T.ascend_set_flag("V_MTE3", 4)
                     T.ascend_wait_flag("V_MTE3", 4)
                 else:
@@ -620,7 +684,7 @@ def build_kernel(
                     sf_ub[0 : bn // 2 // 64, 0:eff_m],
                     L2ASF[j * (bn // 2 // 64) : (j + 1) * (bn // 2 // 64), m_idx + m_mad : m_idx + m_mad + eff_m],
                 )
-                if via_peer:
+                if staged_ep:
                     T.ascend_set_flag("MTE3_V", 4)
                 else:
                     T.ascend_pipe_barrier("PIPE_ALL")
@@ -693,19 +757,21 @@ def build_kernel(
                 T.ascend_wait_flag("M_MTE1", 2)
             if linear == 1:
                 for slab in T.serial(T.ceildiv(valid, _EP_ROWS)):
+                    event = _EV_EP + 2 * slab if shared_slabs else _EV_EP
+                    offset = slab * _EP_ROWS if shared_slabs else 0
                     m = slab * _EP_ROWS
                     length = T.min(_EP_ROWS, aligned_m - m)
-                    T.ascend_cross_core_wait_flag(4, "PIPE_FIX", _EV_EP)
+                    T.ascend_cross_core_wait_flag(4, "PIPE_FIX", event)
                     for nt in T.Unroll(bn // mad_cols, explicit=True):
                         col = nt * mad_cols
                         T.copy(
                             l0c[0, nt, m : m + length, 0:mad_cols],
-                            ep_ub[0:length, col : col + mad_cols],
+                            ep_ub[offset:offset + length, col : col + mad_cols],
                             l0_pitch=aligned_m // 16,
                             unit_flag_ctrl=3,
                             sub_blockid=0,
                         )
-                    T.ascend_cross_core_set_flag(4, "PIPE_FIX", _EV_EP)
+                    T.ascend_cross_core_set_flag(4, "PIPE_FIX", event)
             else:
                 for nt in T.Unroll(bn // mad_cols, explicit=True):
                     col = n0 + nt * mad_cols
@@ -734,6 +800,9 @@ def build_kernel(
         T.ascend_cross_core_set_flag(4, "PIPE_S", _EV_METADATA)
         shared_cube(1, bx, num_tokens, X, XSF, S1W, S1SF, ShY, l1a, l1b, l1_sfa, l1_sfb, l0a, l0b, l0_sfa, l0_sfb, l0c, ep_ub)
         T.ascend_cross_core_wait_flag(4, "PIPE_S", _EV_EP)
+        if shared_slabs:
+            # Drain event 7 before the routed weight pipeline reuses it.
+            T.ascend_cross_core_wait_flag(4, "PIPE_S", _EV_EP + 2)
         if not defer_shared:
             finish_shared_linear2(bx, num_tokens, ShX, ShSF, S2W, S2SF, ShY, l1a, l1b, l1_sfa, l1_sfb, l0a, l0b, l0_sfa, l0_sfb, l0c, ep_ub)
 
@@ -776,11 +845,16 @@ def build_kernel(
         """Publish shared activations before Linear2 and its output before reduction."""
         T.ascend_cross_core_wait_flag(4, "PIPE_S", _EV_METADATA)
         T.ascend_cross_core_set_flag(4, "PIPE_V", _EV_EP)
+        if shared_slabs:
+            T.ascend_cross_core_set_flag(4, "PIPE_V", _EV_EP + 2)
+            T.ascend_set_flag("MTE3_V", 4)
         ntiles = 2 * i // bn
         for tile in T.serial(bx, T.ceildiv(num_tokens, shared_tile_m) * ntiles, blocks):
             m0 = tile // ntiles * shared_tile_m
             valid = T.min(num_tokens - m0, shared_tile_m)
             swiglu_quant(ShY, ep_ub, silu_ub, out_ub, sf_ub, ShX, ShSF, m0, tile % ntiles * bn, valid, valid, clamp_value, shared_phase=True)
+        if shared_slabs:
+            T.ascend_wait_flag("MTE3_V", 4)
         if direct_epilogue:
             with phase_scope(
                 ctx, bx, remote=False, windows={"x": X, "xsf": XSF, "topk": TopkIdx, "topkw": TopkW, "combine": Combine, "flags": Flags}
@@ -870,6 +944,33 @@ def build_kernel(
             T.ascend_set_flag("MTE1_MTE2", wslot)
             T.ascend_cross_core_set_flag(4, "PIPE_MTE1", w4_free)
 
+    def column_tile(work, row_base, end_row):
+        mtiles = T.ceildiv(end_row - row_base, bm)
+        return work % mtiles, work // mtiles * bn
+
+    @T.macro
+    def balanced_tile(m_tile, row_base, end_row):
+        """Use the same aligned split for Cube, weight supply and SwiGLU."""
+        stride_m = T.alloc_var("int32", init=bm)
+        rows_in_expert = end_row - row_base
+        # Distribute whole 16-row groups across the existing tiles. The
+        # first extra tiles get one additional group, so the aligned
+        # lengths differ by at most one group even with many M tiles.
+        if column_first:
+            mtiles = T.max(T.ceildiv(rows_in_expert, bm), 1)
+            quanta = T.ceildiv(rows_in_expert, row_granule)
+            full = quanta // mtiles
+            extra = quanta % mtiles
+            stride_m = (full + T.Cast("int32", m_tile < extra)) * row_granule
+            m_idx = row_base + (m_tile * full + T.min(m_tile, extra)) * row_granule
+        else:
+            if rows_in_expert > bm and rows_in_expert < 2 * bm:
+                stride_m = T.ceildiv(rows_in_expert, 2 * row_granule) * row_granule
+            m_idx = row_base + m_tile * stride_m
+        groups = T.ceildiv(T.min(end_row - m_idx, stride_m), row_granule)
+        actual_m = T.min(T.max(groups, 1), bm // row_granule) * row_granule
+        return m_idx, actual_m
+
     @T.macro
     def aic_linear(
         linear, wave, bx, seq, W, WSF, A, ASF, L2Y, Grouped,
@@ -889,11 +990,18 @@ def build_kernel(
             end_row = Grouped[g]
             tiles = T.ceildiv(end_row - row_base, bm) * ntiles
             while tile < tiles:
-                m_idx = row_base + tile // ntiles * bm
-                n_idx = tile % ntiles * bn
-                actual_m = T.min(T.ceildiv(end_row - m_idx, row_granule) * row_granule, bm)
-                if direct_epilogue:
-                    actual_m = T.max(actual_m, row_granule)
+                if column_first:
+                    m_tile_idx, n_idx = column_tile(tile, row_base, end_row)
+                    m_idx, actual_m = balanced_tile(m_tile_idx, row_base, end_row)
+                elif balance_rows:
+                    m_idx, actual_m = balanced_tile(tile // ntiles, row_base, end_row)
+                    n_idx = tile % ntiles * bn
+                else:
+                    m_idx = row_base + tile // ntiles * bm
+                    n_idx = tile % ntiles * bn
+                    actual_m = T.min(T.ceildiv(end_row - m_idx, row_granule) * row_granule, bm)
+                    if direct_epilogue:
+                        actual_m = T.max(actual_m, row_granule)
                 actual_n = bn
                 # Acquire the sole L0C/Fixpipe destination before issuing MAD work.
                 if linear == 1 and not cooperative_ep:
@@ -987,11 +1095,18 @@ def build_kernel(
         else:
             if not direct_epilogue:
                 wait_flag(Flags, ep_ready + bx, epoch, [L2Y])
-            m_idx = row_base + work // ntiles * bm
-            n_idx = work % ntiles * bn
-            actual_m = T.min(T.ceildiv(end_row - m_idx, row_granule) * row_granule, bm)
-            if direct_epilogue:
-                actual_m = T.max(actual_m, row_granule)
+            if column_first:
+                m_tile_idx, n_idx = column_tile(work, row_base, end_row)
+                m_idx, actual_m = balanced_tile(m_tile_idx, row_base, end_row)
+            elif balance_rows:
+                m_idx, actual_m = balanced_tile(work // ntiles, row_base, end_row)
+                n_idx = work % ntiles * bn
+            else:
+                m_idx = row_base + work // ntiles * bm
+                n_idx = work % ntiles * bn
+                actual_m = T.min(T.ceildiv(end_row - m_idx, row_granule) * row_granule, bm)
+                if direct_epilogue:
+                    actual_m = T.max(actual_m, row_granule)
             swiglu_quant(L2Y, ep_ub, silu_ub, out_ub, sf_ub, L2X, L2ASF, m_idx, n_idx,
                          actual_m, end_row - m_idx, clamp_value)
 
@@ -1011,21 +1126,31 @@ def build_kernel(
             end_row = Grouped[g]
             tiles = T.ceildiv(end_row - row_base, bm) * ntiles
             while tile < tiles:
-                m_idx = row_base + tile // ntiles * bm
-                n_idx = tile % ntiles * bn
-                actual_m = T.min(T.ceildiv(end_row - m_idx, row_granule) * row_granule, bm)
-                if direct_epilogue:
-                    actual_m = T.max(actual_m, row_granule)
-                actual_n = bn
+                if column_first:
+                    m_tile_idx, n_idx = column_tile(tile, row_base, end_row)
+                    m_idx, actual_m = balanced_tile(m_tile_idx, row_base, end_row)
+                elif balance_rows:
+                    m_idx, actual_m = balanced_tile(tile // ntiles, row_base, end_row)
+                    n_idx = tile % ntiles * bn
+                else:
+                    m_idx = row_base + tile // ntiles * bm
+                    n_idx = tile % ntiles * bn
+                    actual_m = T.min(T.ceildiv(end_row - m_idx, row_granule) * row_granule, bm)
+                    if direct_epilogue:
+                        actual_m = T.max(actual_m, row_granule)
                 count = (kdim // bk + 1 - side) // 2 if split_weights else kdim // bk
                 for j in T.serial(0 if cooperative_ep and side == 1 else count):
                     k_block_idx = 2 * j + side if split_weights else j
                     wslot = j % 2 if split_weights else j % 3
                     w4_ready = _EV_W4_READY + wslot * (_EV_W4_READY_1 - _EV_W4_READY)
                     w4_free = _EV_W4_FREE + wslot * (_EV_W4_FREE_1 - _EV_W4_FREE)
-                    if schedule == "stream":
+                    if wait_before_expand:
                         T.ascend_cross_core_wait_flag(4, "PIPE_MTE3", w4_free)
-                    expand_weight(W, g, n_idx, k_block_idx, l1b, ub_fp4, ub_fp8, w4_free, end_row - row_base > bm if dense_grid else False)
+                    expand_weight(
+                        W, g, n_idx, k_block_idx, l1b, ub_fp4, ub_fp8, w4_free,
+                        end_row - row_base > bm if dense_grid else False,
+                        m_tile_idx + 1 == T.ceildiv(end_row - row_base, bm) if column_first else False,
+                    )
                     T.ascend_cross_core_set_flag(4, "PIPE_MTE3", w4_ready)
                 if linear == 1 and cooperative_ep:
                     if side == 1:
@@ -1069,8 +1194,11 @@ def build_kernel(
     def dispatch_route(p, src, s, local_expert, slot, RecvX, RecvSF, Meta, RowOf, x_ub, sf_ub_row, cur_ub):
         row = cur_ub[local_expert]
         cur_ub[local_expert] = row + 1
-        Meta[row, 0] = p
-        Meta[row, 1] = src * k + s
+        if compact_metadata:
+            Meta[row // 4, row % 4] = (p << row_bits) + src * k + s
+        else:
+            Meta[row, 0] = p
+            Meta[row, 1] = src * k + s
         if p == rank:
             RowOf[src, s] = row
         T.copy(x_ub[slot * h : (slot + 1) * h], RecvX[row, :])
@@ -1132,9 +1260,16 @@ def build_kernel(
                 row_offset = bx % group_width if grouped_cores else ((bx - start_row) % blocks + blocks) % blocks
                 for rr in T.serial(T.max(T.ceildiv(tot - row_offset, group_width), 0)):
                     row = start_row + row_offset + rr * group_width
-                    p = Meta[row, 0]
+                    if compact_metadata:
+                        owner = Meta[row // 4, row % 4]
+                        p = owner >> row_bits
+                    else:
+                        p = Meta[row, 0]
                     if p != rank:
-                        dst = Meta[row, 1] * h
+                        if compact_metadata:
+                            dst = (owner & row_mask) * h
+                        else:
+                            dst = Meta[row, 1] * h
                         if not commrw:
                             slot = rr % push_stages
                             T.ascend_wait_flag("MTE3_MTE2", slot)
@@ -1160,6 +1295,21 @@ def build_kernel(
     @T.macro
     def reduce_part(bx, side, num_tokens, TopkIdx, TopkW, RowOf, ZeroRow, L2Y, Combine, ShY, rows_ub, out_row, Y, prefix=False):
         rt = T.ceildiv(num_tokens, 2 * blocks)
+        if cache_reduce:
+            # The packed workspace is idle after the final push. Leave
+            # the output row intact and fetch all three routing arrays.
+            ids = T.view(out_row, (packed_stages * bn * bk // 8,), dtype="int32")
+            coeffs = T.view(out_row, (packed_stages * bn * bk // 8,), dtype="float32")
+            top_i = T.view(TopkIdx, (world * t * k,), dtype="int32")
+            top_w = T.view(TopkW, (world * t * k,), dtype="float32")
+            top_r = T.view(RowOf, (t * k,), dtype="int32")
+            rb = T.min((rt * (2 * bx + side)) // row_align * row_align, t - reduce_rows)
+            ib = (rank * t + rb) * k
+            T.copy(top_i[ib : ib + reduce_words], ids[output_end : output_end + reduce_words])
+            T.copy(top_w[ib : ib + reduce_words], coeffs[output_end + reduce_words : output_end + 2 * reduce_words])
+            T.copy(top_r[rb * k : rb * k + reduce_words], ids[output_end + 2 * reduce_words : output_end + 3 * reduce_words])
+            T.ascend_set_flag("MTE2_S", 6)
+            T.ascend_wait_flag("MTE2_S", 6)
         T.ascend_set_flag("V_MTE2", 0)
         T.ascend_set_flag("MTE3_V", 0)
         # FP32 reduce with the original per-route topk weight;
@@ -1179,20 +1329,24 @@ def build_kernel(
                     wts = []
                     for s in [*range(k)]:
                         w_s = T.alloc_var("float32", init=0)
-                        if TopkIdx[rank, tt, s] >= 0:
-                            w_s = TopkW[rank, tt, s]
+                        if cache_reduce:
+                            if ids[output_end + (tt - rb) * k + s] >= 0:
+                                w_s = coeffs[output_end + reduce_words + (tt - rb) * k + s]
+                        else:
+                            if TopkIdx[rank, tt, s] >= 0:
+                                w_s = TopkW[rank, tt, s]
                         wts.append(w_s)
                     for c0 in T.serial(h // ch):
                         T.ascend_wait_flag("V_MTE2", 0)
                         for s in [*range(k)]:
-                            expert = TopkIdx[rank, tt, s]
+                            expert = ids[output_end + (tt - rb) * k + s] if cache_reduce else TopkIdx[rank, tt, s]
                             if expert < 0:
                                 T.copy(ZeroRow[c0 * ch : c0 * ch + ch], rows_ub[s * ch : (s + 1) * ch])
                             if expert >= 0:
                                 if expert < e0 or expert >= e0 + e:
                                     T.copy(Combine[tt * k + s, c0 * ch : c0 * ch + ch], rows_ub[s * ch : (s + 1) * ch])
                                 else:
-                                    local_row = RowOf[tt, s]
+                                    local_row = ids[output_end + 2 * reduce_words + (tt - rb) * k + s] if cache_reduce else RowOf[tt, s]
                                     T.copy(L2Y[local_row, c0 * ch : c0 * ch + ch], rows_ub[s * ch : (s + 1) * ch])
                         if with_shared:
                             T.copy(ShY[tt, c0 * ch:(c0 + 1) * ch], rows_ub[k * ch:(k + 1) * ch])
@@ -1280,7 +1434,10 @@ def build_kernel(
             T.annotate_layout({ub_fp8: make_ascend_compact_nz_layout(ub_fp8)})
             # On AIV0 the packed weight slots can be reused by Fixpipe after
             # the final MAD consumes the tile. AIV1 has its own private UB.
-            ep_ub = T.view(ub_fp4, (packed_stages * bn * bk // (4 * mn), mn), dtype="bfloat16")
+            if shared_slabs:
+                ep_ub = T.view(ub_fp8, (bm, mn), dtype="bfloat16")
+            else:
+                ep_ub = T.view(ub_fp4, (packed_stages * bn * bk // (4 * mn), mn), dtype="bfloat16")
             silu_ub = T.alloc_shared((_SILU_ROWS, bn // 2), "bfloat16")
             if direct_epilogue:
                 out_ub = T.view(ub_fp4, (packed_stages * bk, bn // 2), dtype="float8_e4m3fn")
@@ -1617,6 +1774,10 @@ def build_kernel(
                                     routes[offset] = (local_count << 16) | (routes[offset] & 65535)
                                 if wave_dispatch:
                                     if earliest < nwaves:
+                                        if ubmem_prefill:
+                                            # Pull two waves ahead so the last two dispatch
+                                            # rounds can drain SwiGLU and remote results.
+                                            earliest = T.max(earliest - 2, 0)
                                         order_ub[order_offset + p * rows + tt] = wave_head[p, earliest]
                                         wave_head[p, earliest] = tt
                                 elif cache_order:
@@ -1718,14 +1879,24 @@ def build_kernel(
                             for slot in [*range(pull_stages)]:
                                 T.ascend_wait_flag("MTE3_MTE2", slot)
                             input_epoch = seq * (e + 1) + part
-                            join(Flags, Trace, tr_ub, bx, input_epoch, fl.numel, [RecvX, RecvSF, Meta, RowOf])
+                            if ubmem_prefill:
+                                # Publish this block's input rows first. The preceding
+                                # wave can finish SwiGLU while the other blocks pull.
+                                T.ascend_pipe_barrier("PIPE_ALL")
+                                store_flag(Flags, fl.numel + bx, input_epoch, [RecvX, RecvSF, Meta, RowOf])
+                                if part > 0:
+                                    finish_peer_ep(part - 1, bx, seq, Flags, L1W, Grouped, l1b, ub_fp4, ub_fp8, L2Y, L2X, L2ASF,
+                                                   direct_ep, silu_ub, out_ub, sf_ub, clamp_value)
+                                wait_group(Flags, Trace, tr_ub, bx, fl.numel, blocks, input_epoch, [RecvX, RecvSF, Meta, RowOf])
+                            else:
+                                join(Flags, Trace, tr_ub, bx, input_epoch, fl.numel, [RecvX, RecvSF, Meta, RowOf])
                             if wave_dispatch:
                                 if part > 0:
                                     T.ascend_cross_core_wait_flag(4, "PIPE_S", _EV_INPUT)
                                 T.ascend_cross_core_set_flag(4, "PIPE_S", _EV_INPUT)
                             else:
                                 T.ascend_cross_core_set_flag(4, "PIPE_S", _EV_INPUT if part == 0 else _EV_REMAINING_INPUT)
-                            if cooperative_ep and part > 0:
+                            if cooperative_ep and not ubmem_prefill and part > 0:
                                 finish_peer_ep(part - 1, bx, seq, Flags, L1W, Grouped, l1b, ub_fp4, ub_fp8, L2Y, L2X, L2ASF,
                                                direct_ep, silu_ub, out_ub, sf_ub, clamp_value)
                             # AIV0 publishes each completed wave once Fixpipe drains.

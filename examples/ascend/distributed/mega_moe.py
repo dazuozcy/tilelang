@@ -26,8 +26,8 @@ phases:
 5. Linear2, the same GEMM shape, epilogue bf16, into ``L2Y``.
 6. Combine: every row of ``L2Y`` belongs to one (source rank, token, slot); the
    block that owns the row stages it in UB, pushes it with ``T.symm.put`` to the
-   source rank's ``combine`` window. The manual pipeline releases one completion
-   flag per sending block after its writes drain.
+   source rank's ``combine`` window. The manual pipeline announces completion
+   after the sending blocks drain their writes.
    Rows of local experts stay in ``L2Y``.
 7. Reduce: for every local token, sum the ``topk`` combine rows (weighted by
    ``topk_weights``) in fp32, optionally add the shared experts and apply
@@ -41,15 +41,16 @@ so every rank must launch the same sequence of calls. Cross-block barriers
 inside the kernel use the same local flag protocol (block ``bx`` posts ``seq``
 and every block waits for all of them).
 
-Differences from DeepGEMM-Ascend that are intentional (see the module docstring
-of ``transform_weights_for_mega_moe``): compute and communication run in
-phases rather than overlapped.
+The manual schedule overlaps dispatch, GEMMs and combine across waves of
+experts. On grids with enough UB space, Fixpipe delivers Linear1 tiles
+directly to AIV1 for SwiGLU while AIV0 supplies packed weights.
 """
 
+import functools
 import math
+import os
 import time
 
-import os
 import torch
 
 from tilelang.ascend.language.comm import resolve_wait_timeout
@@ -266,8 +267,8 @@ class SymmBuffer:
 
     def _get_ctx(self) -> torch.Tensor:
         """Build the address table for the selected communication transport."""
-        windows = {name: self._regs[name] for name in WINDOWS}
         if self.ctx is None:
+            windows = {name: self._regs[name] for name in WINDOWS}
             self.ctx = self.group.make_ctx(windows, transport=self._ctx_transport)
         return self.ctx
 
@@ -1617,6 +1618,12 @@ def build_kernel(
 # ----------------------------------------------------------------------------
 
 
+@functools.lru_cache(maxsize=16)
+def _as_bf16_clamp(value: float) -> float:
+    """Round a scalar on the host once when a model reuses its activation clamp."""
+    return torch.tensor(value, dtype=torch.bfloat16, device="cpu").item()
+
+
 def fp8_fp4_mega_moe(
     y: torch.Tensor,
     l1_weights: tuple[torch.Tensor, torch.Tensor],
@@ -1695,7 +1702,10 @@ def fp8_fp4_mega_moe(
             raise RuntimeError("shared_l1_weights / shared_l2_weights must be the output of transform_weights_for_mega_moe")
     if activation_clamp is None:
         activation_clamp = float("inf")
-    clamp_value = torch.tensor(activation_clamp, dtype=torch.bfloat16).item()  # the BF16 clamp the kernel applies
+    if isinstance(activation_clamp, (int, float)):
+        clamp_value = _as_bf16_clamp(float(activation_clamp))
+    else:
+        clamp_value = torch.tensor(activation_clamp, dtype=torch.bfloat16).item()
     scratch = buf._get_scratch()
     if cumulative_local_expert_recv_stats is None:
         stats = scratch["stats"]
@@ -1706,8 +1716,8 @@ def fp8_fp4_mega_moe(
     with_rms = rms_weight is not None
     with_shared = buf.num_shared_experts > 0
     w4 = l1_weights[0].dtype == torch.int8  # packed FP4: the kernel expands the tiles
-    out_dtype = str(y.dtype).replace("torch.", "")
-    stage = buf.stage if hasattr(buf, "stage") else 7
+    out_dtype = "bfloat16" if y.dtype == torch.bfloat16 else str(y.dtype).replace("torch.", "")
+    stage = getattr(buf, "stage", 7)
     manual = _use_manual_kernel(
         buf,
         out_dtype=out_dtype,
@@ -1733,7 +1743,7 @@ def fp8_fp4_mega_moe(
             shared_l2_weights = _plain_weight_scale(shared_l2_weights, 2)
     schedule = _select_manual_schedule(buf, num_tokens, with_shared) if manual else "stream"
     key = (
-        str(y.dtype),
+        out_dtype,
         with_rms,
         with_shared,
         _TRACE,
@@ -1788,20 +1798,21 @@ def fp8_fp4_mega_moe(
     seq = getattr(buf, "_seq", 0) + 1
     buf._seq = seq
     kernel = buf._kernel[key]
-    windows = {tag: t.tensor for tag, t in buf._regs.items()}
+    regs = buf._regs
     args = [
-        windows["x"],
-        windows["xsf"],
-        windows["topk"],
-        windows["topkw"],
-        windows["combine"],
-        windows["flags"] if manual else buf._auto_flags,
+        regs["x"].tensor,
+        regs["xsf"].tensor,
+        regs["topk"].tensor,
+        regs["topkw"].tensor,
+        regs["combine"].tensor,
+        regs["flags"].tensor if manual else buf._auto_flags,
         buf._get_ctx(),
         l1_weights[0],
         l1_weights[1],
         l2_weights[0],
         l2_weights[1],
-        *([shared_l1_weights[0], shared_l1_weights[1], shared_l2_weights[0], shared_l2_weights[1]] if with_shared else []),
+        *(shared_l1_weights if with_shared else ()),
+        *(shared_l2_weights if with_shared else ()),
         scratch["recv_x"],
         scratch["recv_sf"],
         scratch["l2_x"],
@@ -1852,9 +1863,9 @@ def fp8_fp4_mega_moe(
             if bad:
                 print(f"  block {b}: {bad}", flush=True)
         print(
-            f"[rank {buf.rank}] flags: ready {windows['flags'][buf._flags_layout.ready : buf._flags_layout.ready + buf.world_size].tolist()} "
-            f"reads>=seq {int((windows['flags'][buf._flags_layout.reads : buf._flags_layout.slot] >= seq).sum())} "
-            f"slots>=seq {int((windows['flags'][buf._flags_layout.slot : buf._flags_layout.progress] >= seq).sum())}",
+            f"[rank {buf.rank}] flags: ready {regs['flags'].tensor[buf._flags_layout.ready : buf._flags_layout.ready + buf.world_size].tolist()} "
+            f"reads>=seq {int((regs['flags'].tensor[buf._flags_layout.reads : buf._flags_layout.slot] >= seq).sum())} "
+            f"slots>=seq {int((regs['flags'].tensor[buf._flags_layout.slot : buf._flags_layout.progress] >= seq).sum())}",
             flush=True,
         )
     if os.environ.get("MEGA_DEBUG_SCRATCH") == "dump":
@@ -1872,8 +1883,8 @@ def fp8_fp4_mega_moe(
                         for k in ("counts", "total", "grouped", "meta", "rowof", "recv_x", "recv_sf", "l2_x", "l2_sf", "l2_y")
                     },
                     "topk_stage": scratch["topk_stage"].cpu(),
-                    "combine": windows["combine"].cpu(),
-                    "flags": windows["flags"].cpu(),
+                    "combine": regs["combine"].tensor.cpu(),
+                    "flags": regs["flags"].tensor.cpu(),
                 },
                 f"/tmp/opencode/mm/mega_dbg_{buf.rank}{'_seq' + str(seq) if os.environ.get('MEGA_DUMP_CALL') == str(seq) else '_last'}.pt",
             )  # ``MEGA_DUMP_CALL`` keeps that call

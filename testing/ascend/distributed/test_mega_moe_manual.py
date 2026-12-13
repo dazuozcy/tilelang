@@ -1,6 +1,7 @@
 """Host-side checks for the distributed MegaMoE schedule and sender banks."""
 
 import importlib.util
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -84,19 +85,61 @@ def test_three_rank_lowering(moe, transport):
 
 
 @pytest.mark.parametrize("transport", ["commrw", "ubmem_direct"])
-@pytest.mark.parametrize("tokens", [64, 256])
-def test_shared_fixpipe_credits(moe, transport, tokens):
-    # The second GEMM consumes nine K blocks. Both N halves must finish
-    # reading the last activation before a new tile can overwrite L0A0.
-    buf = _buffer(moe, 4, 24, tokens, transport, hidden=5120, intermediate=2304)
+@pytest.mark.parametrize("tokens,experts,hidden,intermediate", [
+    (64, 24, 5120, 2304),
+    (256, 24, 5120, 2304),
+    (64, 96, 5120, 2304),
+    (256, 96, 7168, 3072),
+    (4096, 96, 5120, 2304),
+    (4096, 96, 7168, 3072),
+    (16384, 96, 5120, 2304),
+    (16384, 96, 7168, 3072),
+])
+def test_shared_fixpipe_credits(moe, transport, tokens, experts, hidden, intermediate):
+    buf = _buffer(moe, 4, experts, tokens, transport, hidden=hidden, intermediate=intermediate)
     width = buf.channels_per_peer + 6 if transport == "commrw" else 6
     buf.ctx = torch.empty(8 + buf.world_size * width, dtype=torch.int64)
     schedule = moe._select_manual_schedule(buf, tokens, True)
     kernel = _load("mega_moe_manual_kernel").build_kernel(buf, with_shared=True, schedule=schedule)
     with tvm.transform.PassContext(opt_level=3, config={"tl.enable_auto_schedule": False, "tl.disable_shared_memory_reuse": True}):
         source = tilelang.lower(kernel, target="ascend", enable_device_compile=False).kernel_source
-    assert "asc_sync_notify(PIPE_M, PIPE_MTE1, static_cast<event_t>(2))" in source
-    assert "asc_sync_wait(PIPE_M, PIPE_MTE1, static_cast<event_t>(2))" in source
+    # The balanced grids require Cube and both
+    # vector roles to replay the same aligned row split.
+    column_first = hidden == 7168 and tokens == 16384
+    balanced = column_first or (transport == "commrw" and tokens == 4096)
+    assert ("stride_m" in source) == balanced
+    # A column-first walk takes the remainder by the expert's dynamic M count
+    # in both the routed GEMMs and their vector epilogue.
+    for index in ("tile", "work"):
+        pattern = rf"\b{index}(?:_\d+)? % \(\(\(end_row"
+        assert bool(re.search(pattern, source)) == column_first
+    if column_first and transport == "ubmem_direct":
+        # The GM epilogue keeps one expert per four-core group.
+        assert "tile = (tile + 4)" in source
+        assert "part < 14;" in source
+        assert "earliest = max((earliest - 2), 0);" in source
+    if column_first and transport == "commrw":
+        # Four independent groups of seven cores, two experts per group.
+        assert "tile = (tile + 7)" in source
+        assert "group_idx < 2;" in source
+        assert "part < 12;" in source
+        # Reused FP4 weights switch from last to first victim on the last M tile.
+        for weight in ("L1W", "L2W"):
+            loads = [line for line in source.splitlines() if "asc_copy_gm2ub" in line and f"{weight}[" in line]
+            for hint in (0, 1, 4):
+                assert any(f"static_cast<asc_load_l2_cache_mode>({hint})" in line for line in loads)
+        # The second shared slab returns AIV0 event 7 before routed FP4
+        # weights can publish their first ready notification on that event.
+        assert "asc_sync_intra_wait(PIPE_S, 7)" in source
+    if transport == "ubmem_direct" and tokens > 256 and (hidden == 5120 or tokens == 16384):
+        # Retain the original grid for narrow output or insufficient UB for three push slots.
+        assert "asc_sync_intra_arrive(PIPE_FIX, 21)" not in source
+        return
+    if intermediate // 256 % 2:
+        # Both N halves must finish reading the last activation of an odd
+        # number of K blocks before the next tile can overwrite L0A0.
+        assert "asc_sync_notify(PIPE_M, PIPE_MTE1, static_cast<event_t>(2))" in source
+        assert "asc_sync_wait(PIPE_M, PIPE_MTE1, static_cast<event_t>(2))" in source
     # AIV1 consumes two independent 128-row slabs. Its flag bank is
     # offset by 16 on the AIC side, including the final credit drain.
     for event in (5, 7):
